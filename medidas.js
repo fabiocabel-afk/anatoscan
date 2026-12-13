@@ -52,7 +52,8 @@
   }
 
   // Trecho horizontal contínuo da silhueta que passa (perto) de cx na linha y.
-  function trecho(m, y, cx) {
+  // limE/limD (opcionais) cortam o trecho — usados para não somar o braço encostado ao tronco.
+  function trecho(m, y, cx, limE, limD) {
     y = Math.round(y);
     if (y < 0 || y >= m.h) return null;
     const x = Math.round(cx), R = Math.max(3, Math.round(m.w * 0.01));
@@ -65,31 +66,58 @@
     let x0 = achou, x1 = achou;
     while (m.em(x0 - 1, y)) x0--;
     while (m.em(x1 + 1, y)) x1++;
-    // largura com borda suave: soma da cobertura dos pixels do trecho e vizinhos
+    let cE = false, cD = false;
+    if (limE != null && x0 < limE) { x0 = Math.ceil(limE); cE = true; }
+    if (limD != null && x1 > limD) { x1 = Math.floor(limD); cD = true; }
+    if (x1 < x0) return null;
+    // largura com borda suave: soma da cobertura dos pixels do trecho e vizinhos (sem vizinhos do lado cortado)
     let soma = 0;
-    for (let xx = x0 - 2; xx <= x1 + 2; xx++) if (xx >= 0 && xx < m.w) soma += m.d[y * m.w + xx];
-    return { x0, x1, y, w: soma / 255 };
+    for (let xx = x0 - (cE ? 0 : 2); xx <= x1 + (cD ? 0 : 2); xx++) if (xx >= 0 && xx < m.w) soma += m.d[y * m.w + xx];
+    return { x0, x1, y, w: soma / 255, cortado: cE || cD };
   }
 
   // Largura do membro perpendicular ao segmento a→b, no ponto t (0..1).
-  function perpendicular(m, a, b, t) {
+  // Devolve também cada metade (pos = lado +n, neg = lado −n). parar(x,y) opcional interrompe a linha.
+  function perpendicular(m, a, b, t, parar) {
     const p = interp(a, b, t);
     const dx = b.x - a.x, dy = b.y - a.y, Lm = Math.hypot(dx, dy) || 1;
     const nx = -dy / Lm, ny = dx / Lm;
     if (!m.em(p.x, p.y)) return null;
     const lim = m.w + m.h;
-    let s1 = 0; while (s1 < lim && m.em(p.x + nx * (s1 + 0.5), p.y + ny * (s1 + 0.5))) s1 += 0.5;
-    let s2 = 0; while (s2 < lim && m.em(p.x - nx * (s2 + 0.5), p.y - ny * (s2 + 0.5))) s2 += 0.5;
+    const pode = u => !parar || !parar(p.x + nx * u, p.y + ny * u);
+    let s1 = 0; while (s1 < lim && pode(s1 + 0.5) && m.em(p.x + nx * (s1 + 0.5), p.y + ny * (s1 + 0.5))) s1 += 0.5;
+    let s2 = 0; while (s2 < lim && pode(-(s2 + 0.5)) && m.em(p.x - nx * (s2 + 0.5), p.y - ny * (s2 + 0.5))) s2 += 0.5;
+    const cortado = (!pode(s1 + 0.5) && m.em(p.x + nx * (s1 + 0.5), p.y + ny * (s1 + 0.5))) ||
+      (!pode(-(s2 + 0.5)) && m.em(p.x - nx * (s2 + 0.5), p.y - ny * (s2 + 0.5)));
     // largura com borda suave: integral da cobertura ao longo da linha (passo 0,25 px)
-    let soma = 0;
-    for (let u = -s2 - 2; u <= s1 + 2; u += 0.25) soma += m.val(p.x + nx * u, p.y + ny * u);
-    return { w: soma * 0.25 / 255, t, a: { x: p.x + nx * s1, y: p.y + ny * s1 }, b: { x: p.x - nx * s2, y: p.y - ny * s2 } };
+    let pos = 0, neg = 0;
+    for (let u = 0.125; u <= s1 + 2; u += 0.25) { if (!pode(u)) break; pos += m.val(p.x + nx * u, p.y + ny * u); }
+    for (let u = 0.125; u <= s2 + 2; u += 0.25) { if (!pode(-u)) break; neg += m.val(p.x - nx * u, p.y - ny * u); }
+    pos *= 0.25 / 255; neg *= 0.25 / 255;
+    return { w: pos + neg, pos, neg, nx, ny, p, t, cortado, a: { x: p.x + nx * s1, y: p.y + ny * s1 }, b: { x: p.x - nx * s2, y: p.y - ny * s2 } };
   }
 
-  function faixa(m, a, b, t0, t1, modo) {
+  // Braço/antebraço/punho: o lado de FORA nunca encosta em nada (braços em A).
+  // Se o lado de dentro ficou muito maior que o de fora, o braço encostou no tronco:
+  // usa o lado de fora espelhado (o osso fica perto do meio do braço).
+  function membroLivre(m, a, b, t, cxCorpo) {
+    const r = perpendicular(m, a, b, t);
+    if (!r) return null;
+    const posDentro = r.nx * (cxCorpo - r.p.x) > 0;
+    const dentro = posDentro ? r.pos : r.neg, fora = posDentro ? r.neg : r.pos;
+    r.fora = fora;
+    if (dentro > fora * 1.6 + 1.5) {
+      r.encostado = true; r.w = 2 * fora;
+      r.a = { x: r.p.x + r.nx * fora, y: r.p.y + r.ny * fora };
+      r.b = { x: r.p.x - r.nx * fora, y: r.p.y - r.ny * fora };
+    }
+    return r;
+  }
+
+  function faixa(t0, t1, modo, medir) {
     let melhor = null;
     for (let t = t0; t <= t1 + 1e-9; t += 0.025) {
-      const r = perpendicular(m, a, b, t);
+      const r = medir(t);
       if (!r) continue;
       if (!melhor || (modo === 'max' ? r.w > melhor.w : r.w < melhor.w)) melhor = r;
     }
@@ -140,57 +168,38 @@
     const avisos = [];
 
     const centroX = f => f <= 0 ? sh.x : f >= 1 ? hp.x : sh.x + (hp.x - sh.x) * f;
-    const perfil = new Array(NG).fill(null);
-    const linhas = new Array(NG).fill(null);
-    let virilha = null;
-    for (let i = 0; i < NG; i++) {
-      const f = fDe(i), y = yS + f * T;
-      if (y < lv.topo || y > lv.base) continue;
-      if (virilha != null) continue;
-      const r = trecho(m, y, centroX(f));
-      if (!r) { if (f > 0.6) virilha = f; continue; }
-      perfil[i] = r.w / H;
-      linhas[i] = [r.x0, r.x1, r.y];
-    }
-
-    // Faixa do pescoço: entre a boca e o ombro.
-    const boca = meio(P.MOUTH_L, P.MOUTH_R);
-    const gap = yS - boca.y;
-    const pescoco = [(boca.y + 0.35 * gap - yS) / T, (yS - 0.15 * gap - yS) / T];
-    let pMin = null, pIdx = null;
-    for (let i = idxDe(pescoco[0]); i <= idxDe(pescoco[1]); i++) {
-      if (i >= 0 && i < NG && perfil[i] != null && (pMin == null || perfil[i] < pMin)) { pMin = perfil[i]; pIdx = i; }
-    }
-
-    const esc = { pescoco: pMin, tronco: T / H };
+    const esc = { tronco: T / H };
     const membros = {};
     const n = v => (v ? v.w / H : null);
+    const bordasBraco = []; // limites que o tronco não pode passar (braço encostado)
 
     if (vista === 'frente') {
       for (const [lado, s] of [['esq', '_L'], ['dir', '_R']]) {
         const SH = P['SH' + s], EL = P['EL' + s], WR = P['WR' + s], HI = P['HIP' + s], KN = P['KN' + s], AN = P['AN' + s];
-        const br = perpendicular(m, SH, EL, 0.5);
-        const ab = faixa(m, EL, WR, 0.1, 0.4, 'max');
-        const pu = faixa(m, EL, WR, 0.8, 0.95, 'min');
-        const cx = perpendicular(m, HI, KN, 0.35);
-        const pa = faixa(m, KN, AN, 0.15, 0.5, 'max');
-        const to = faixa(m, KN, AN, 0.8, 0.95, 'min');
+        const br = membroLivre(m, SH, EL, 0.5, sh.x);
+        const ab = faixa(0.1, 0.4, 'max', t => membroLivre(m, EL, WR, t, sh.x));
+        const pu = faixa(0.8, 0.95, 'min', t => membroLivre(m, EL, WR, t, sh.x));
+        // Pernas: cada uma só até a linha do meio do corpo (coxas encostadas não somam).
+        const sg = Math.sign(HI.x - hp.x) || (lado === 'esq' ? 1 : -1);
+        const meioCorpo = (x) => (x - hp.x) * sg < 0;
+        const cx = perpendicular(m, HI, KN, 0.35, meioCorpo);
+        const pa = faixa(0.15, 0.5, 'max', t => perpendicular(m, KN, AN, t, meioCorpo));
+        const to = faixa(0.8, 0.95, 'min', t => perpendicular(m, KN, AN, t, meioCorpo));
         esc['braco_' + lado] = n(br); esc['antebraco_' + lado] = n(ab); esc['punho_' + lado] = n(pu);
         esc['coxa_' + lado] = n(cx); esc['panturrilha_' + lado] = n(pa); esc['tornozelo_' + lado] = n(to);
         membros['braco_' + lado] = br; membros['antebraco_' + lado] = ab; membros['punho_' + lado] = pu;
         membros['coxa_' + lado] = cx; membros['panturrilha_' + lado] = pa; membros['tornozelo_' + lado] = to;
         esc['umero_' + lado] = dist(SH, EL) / H; esc['antebracoComp_' + lado] = dist(EL, WR) / H;
         esc['femur_' + lado] = dist(HI, KN) / H; esc['tibia_' + lado] = dist(KN, AN) / H;
-        // Braço encostado no tronco? (cotovelo ou punho dentro do trecho do tronco)
-        for (const J of [EL, WR]) {
-          const f = (J.y - yS) / T;
-          if (f > 0 && f < 1.2) {
-            const r = trecho(m, J.y, centroX(f));
-            if (r && J.x >= r.x0 && J.x <= r.x1) { avisos.push('bracoEncostado'); break; }
-          }
+        if ((br && br.encostado) || (ab && ab.encostado)) avisos.push('bracoEncostado');
+        if (cx && cx.cortado) avisos.push('coxasEncostadas');
+        // Linha interna do braço (eixo − metade de fora), do ombro até a mão.
+        const hU = br ? br.fora : null, hF = ab ? ab.fora : (pu ? pu.fora : null);
+        if (hU != null && hF != null) {
+          const MAO = { x: WR.x + (WR.x - EL.x) * 0.35, y: WR.y + (WR.y - EL.y) * 0.35 };
+          const lado1 = Math.sign(SH.x - sh.x) || 1;
+          bordasBraco.push({ sg: lado1, pts: [[SH, hU], [EL, (hU + hF) / 2], [WR, hF], [MAO, hF]] });
         }
-        // Coxas encostadas?
-        if (cx && cx.w > dist(P.HIP_L, P.HIP_R) * 1.6) avisos.push('coxasEncostadas');
       }
       esc.ombros = dist(P.SH_L, P.SH_R) / H;
       esc.quadrilLarg = dist(P.HIP_L, P.HIP_R) / H;
@@ -199,11 +208,53 @@
       const s = vis('_L') >= vis('_R') ? '_L' : '_R';
       const HI = P['HIP' + s], KN = P['KN' + s], AN = P['AN' + s];
       const cx = perpendicular(m, HI, KN, 0.35);
-      const pa = faixa(m, KN, AN, 0.15, 0.5, 'max');
-      const to = faixa(m, KN, AN, 0.8, 0.95, 'min');
+      const pa = faixa(0.15, 0.5, 'max', t => perpendicular(m, KN, AN, t));
+      const to = faixa(0.8, 0.95, 'min', t => perpendicular(m, KN, AN, t));
       esc.coxa = n(cx); esc.panturrilha = n(pa); esc.tornozelo = n(to);
       membros.coxa = cx; membros.panturrilha = pa; membros.tornozelo = to;
     }
+
+    // Onde o braço passa numa linha y, o tronco não pode ir além da borda de dentro do braço.
+    function limitesTronco(y) {
+      let limE = null, limD = null;
+      for (const bb of bordasBraco) {
+        const pts = bb.pts;
+        for (let k = 0; k < pts.length - 1; k++) {
+          const [A, ha] = pts[k], [B, hb] = pts[k + 1];
+          if (y < Math.min(A.y, B.y) || y > Math.max(A.y, B.y) || A.y === B.y) continue;
+          const u = (y - A.y) / (B.y - A.y), x = A.x + (B.x - A.x) * u, h = ha + (hb - ha) * u;
+          const borda = x - bb.sg * h;
+          if (bb.sg > 0) limD = limD == null ? borda : Math.min(limD, borda);
+          else limE = limE == null ? borda : Math.max(limE, borda);
+          break;
+        }
+      }
+      return [limE, limD];
+    }
+
+    const perfil = new Array(NG).fill(null);
+    const linhas = new Array(NG).fill(null);
+    let virilha = null;
+    for (let i = 0; i < NG; i++) {
+      const f = fDe(i), y = yS + f * T;
+      if (y < lv.topo || y > lv.base) continue;
+      if (virilha != null) continue;
+      const [limE, limD] = f > 0.1 ? limitesTronco(y) : [null, null];
+      const r = trecho(m, y, centroX(f), limE, limD);
+      if (!r) { if (f > 0.6) virilha = f; continue; }
+      perfil[i] = r.w / H;
+      linhas[i] = [r.x0, r.x1, r.y];
+    }
+
+    // Pescoço: só a parte de baixo do trecho boca→ombro (evita queixo e mandíbula).
+    const boca = meio(P.MOUTH_L, P.MOUTH_R);
+    const gap = yS - boca.y;
+    const pescoco = [(boca.y + 0.55 * gap - yS) / T, (yS - 0.15 * gap - yS) / T];
+    let pMin = null, pIdx = null;
+    for (let i = idxDe(pescoco[0]); i <= idxDe(pescoco[1]); i++) {
+      if (i >= 0 && i < NG && perfil[i] != null && (pMin == null || perfil[i] < pMin)) { pMin = perfil[i]; pIdx = i; }
+    }
+    esc.pescoco = pMin;
 
     return {
       ok: true, vista, H, topo: lv.topo, base: lv.base, yS, yH, T,
@@ -253,7 +304,8 @@
   const r1 = v => (v == null || !isFinite(v) ? null : Math.round(v * 10) / 10);
 
   /* Converte frente + lado em centímetros. */
-  function calcular(frente, lado, alturaCm) {
+  function calcular(frente, lado, alturaCm, calib) {
+    calib = calib || {};
     const k = alturaCm;
     const avisos = [];
     const circ = {}, comp = {}, niveis = {};
@@ -276,12 +328,15 @@
     };
     tronco('peito', 0.30, 0.34, 'mediana');
     tronco('cintura', 0.45, 0.85, 'min');
+    tronco('abdomen', 0.71, 0.75, 'mediana');
     const fimQuadril = Math.min(frente.virilha != null ? frente.virilha - 0.02 : 1.3, 1.45);
     tronco('quadril', 0.80, fimQuadril, 'max');
 
     const fe = frente.esc, le = lado ? lado.esc : {};
     if (fe.pescoco != null && le.pescoco != null) {
-      circ.pescoco = { cm: r1(elipse(fe.pescoco, le.pescoco) * k), largura: r1(fe.pescoco * k), profundidade: r1(le.pescoco * k), metodo: 'frente+lado' };
+      // pescoço: a profundidade costuma ser parecida com a largura; limita para não pegar queixo/nuca
+      const d = Math.min(Math.max(le.pescoco, fe.pescoco * 0.8), fe.pescoco * 1.3);
+      circ.pescoco = { cm: r1(elipse(fe.pescoco, d) * k), largura: r1(fe.pescoco * k), profundidade: r1(d * k), metodo: 'frente+lado' };
     } else circ.pescoco = null;
 
     for (const lad of ['dir', 'esq']) {
@@ -296,6 +351,14 @@
           ? { cm: r1(elipse(w, d) * k), largura: r1(w * k), profundidade: r1(d * k), metodo: 'frente+lado' }
           : { cm: r1(Math.PI * w * k), largura: r1(w * k), metodo: 'frente (seção redonda)' };
       }
+    }
+
+    // Calibração pessoal (fator por tipo de medida, vale para os dois lados)
+    for (const kk in circ) {
+      const c = circ[kk]; if (!c) continue;
+      const f = calib[kk.replace(/_(dir|esq)$/, '')];
+      c.cmBruto = c.cm;
+      if (f) { c.cm = r1(c.cm * f); c.fator = f; }
     }
 
     const med2 = (a, b) => (a != null && b != null ? (a + b) / 2 : a != null ? a : b);

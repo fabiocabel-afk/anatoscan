@@ -1,7 +1,7 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.3';
+  const APP_VERSION = '1.0.4';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
@@ -138,10 +138,10 @@
     const razao = M.dist(P.SH_L, P.SH_R) / T;
     if (razao < 0.45) return { ok: false, chave: 'deFrente', msg: 'Fique de frente para a câmera.' };
     const aE = M.anguloBraco(P.SH_L, P.WR_L), aD = M.anguloBraco(P.SH_R, P.WR_R);
-    if (Math.min(aE, aD) < 22) return { ok: false, chave: 'abrirBracos', msg: 'Abra um pouco os braços, afastando as mãos do corpo, como um A.' };
+    if (Math.min(aE, aD) < 28) return { ok: false, chave: 'abrirBracos', msg: 'Abra mais os braços, como um A, sem encostar no corpo.' };
     if (Math.max(aE, aD) > 55) return { ok: false, chave: 'baixarBracos', msg: 'Abaixe um pouco os braços.' };
     const pes = M.dist(P.AN_L, P.AN_R) / Math.max(M.dist(P.HIP_L, P.HIP_R), 1);
-    if (pes < 1.25) return { ok: false, chave: 'abrirPes', msg: 'Afaste um pouco os pés, na largura dos ombros.' };
+    if (pes < 1.5) return { ok: false, chave: 'abrirPes', msg: 'Afaste mais os pés, um pouco além da largura dos ombros, sem as coxas se tocarem.' };
     if (pes > 2.8) return { ok: false, chave: 'fecharPes', msg: 'Aproxime um pouco os pés.' };
     return { ok: true, razao };
   }
@@ -548,7 +548,7 @@
   }
 
   const ROTULOS = [
-    ['pescoco', 'Pescoço', 'baixa'], ['peito', 'Peito (tórax)'], ['cintura', 'Cintura'], ['quadril', 'Quadril'],
+    ['pescoco', 'Pescoço', 'baixa'], ['peito', 'Peito (tórax)'], ['cintura', 'Cintura (parte mais fina)'], ['abdomen', 'Abdômen (altura do umbigo)'], ['quadril', 'Quadril'],
     ['braco_dir', 'Braço direito', 'media'], ['braco_esq', 'Braço esquerdo', 'media'],
     ['antebraco_dir', 'Antebraço direito', 'media'], ['antebraco_esq', 'Antebraço esquerdo', 'media'],
     ['punho_dir', 'Punho direito', 'baixa'], ['punho_esq', 'Punho esquerdo', 'baixa'],
@@ -559,8 +559,8 @@
   const ROT_COMP = [['larguraOmbros', 'Largura dos ombros'], ['larguraQuadril', 'Largura do quadril'], ['tronco', 'Tronco (ombro ao quadril)'],
     ['braco', 'Braço (ombro ao cotovelo)'], ['antebraco', 'Antebraço (cotovelo ao punho)'], ['coxa', 'Coxa (quadril ao joelho)'], ['perna', 'Perna (joelho ao tornozelo)']];
   const AVISOS = {
-    bracoEncostado: 'Os braços pareceram encostar no corpo. Isso pode aumentar peito, cintura ou quadril. No próximo, abra um pouco mais os braços.',
-    coxasEncostadas: 'As coxas pareceram encostadas. Afaste um pouco mais os pés no próximo.',
+    bracoEncostado: 'Os braços encostaram no corpo. Medi o braço pelo lado de fora e cortei o tronco na borda do braço, mas com os braços mais abertos fica mais preciso.',
+    coxasEncostadas: 'As coxas estavam encostadas: medi cada uma até o meio do corpo. Afastando mais os pés fica mais preciso.',
     semLado: 'A vista de lado não foi capturada: as medidas do tronco ficaram incompletas.',
     ladoIncompleto: 'Você talvez não estivesse totalmente de lado. Peito, cintura e quadril podem ter ficado imprecisos.'
   };
@@ -577,7 +577,7 @@
   }
 
   function renderMedidas() {
-    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm);
+    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm, cfg.calibracao);
     ultimo._calc = r;
     const av = $('#avisos'); av.innerHTML = '';
     if (r.avisos.length) r.avisos.forEach(a => { const d = document.createElement('div'); d.className = 'aviso'; d.textContent = AVISOS[a] || a; av.appendChild(d); });
@@ -589,10 +589,13 @@
     for (const [k, nome, prec] of ROTULOS) {
       const c = r.circ[k];
       const el = document.createElement('div'); el.className = 'med';
-      const chip = prec === 'baixa' ? '<span class="chip baixa">precisão baixa</span>' : prec === 'media' ? '<span class="chip media">só de frente</span>' : '';
+      const chip = (prec === 'baixa' ? '<span class="chip baixa">precisão baixa</span>' : prec === 'media' ? '<span class="chip media">só de frente</span>' : '') +
+        (c && c.fator ? '<span class="chip calib">calibrado</span>' : '');
       el.innerHTML = `<div class="l1"><div class="nome">${nome}${chip}</div><div class="val">${fmt(c && c.cm)} <small>cm</small></div></div>` +
         `<div class="info">${c ? (c.profundidade != null ? `largura ${fmt(c.largura)} × profundidade ${fmt(c.profundidade)} cm` : `largura ${fmt(c.largura)} cm, considerando seção redonda`) : 'não foi possível medir'}</div>` +
-        `<div class="fita">Fita métrica: <input type="number" inputmode="decimal" step="0.1" data-k="${k}" placeholder="cm"> <span class="dif" data-d="${k}"></span></div>`;
+        `<div class="fita">Fita métrica: <input type="number" inputmode="decimal" step="0.1" data-k="${k}" placeholder="cm"> <span class="dif" data-d="${k}"></span></div>` +
+        `<div class="acoesCal"><button class="cal" data-cal="${k}" style="display:none">Calibrar com a fita</button>` +
+        (c && c.fator ? `<button class="cal rem" data-rem="${k}">Remover calibração</button>` : '') + `</div>`;
       lc.appendChild(el);
       const inp = el.querySelector('input'); inp.value = fitas[k] || '';
       const atualizar = () => {
@@ -602,6 +605,12 @@
         sp.className = 'dif ' + (pct <= 3 ? 'bom' : pct <= 7 ? 'medio' : 'ruim');
         sp.textContent = (d > 0 ? '+' : '') + fmt(Math.round(d * 10) / 10) + ' cm (' + fmt(Math.round(pct * 10) / 10) + '%)';
       };
+      const btnCal = el.querySelector('[data-cal]');
+      const mostrarCal = () => { const v = parseFloat(String(inp.value).replace(',', '.')); btnCal.style.display = (v > 0 && c && Math.abs(c.cm - v) >= 0.2) ? '' : 'none'; };
+      inp.addEventListener('input', mostrarCal); mostrarCal();
+      btnCal.addEventListener('click', () => calibrar(k, c, parseFloat(String(inp.value).replace(',', '.'))));
+      const btnRem = el.querySelector('[data-rem]');
+      if (btnRem) btnRem.addEventListener('click', () => removerCalibracao(k));
       inp.addEventListener('input', atualizar); atualizar();
     }
     const lp = $('#listaComp'); lp.innerHTML = '';
@@ -610,6 +619,25 @@
       el.innerHTML = `<div class="l1"><div class="nome">${nome}</div><div class="val">${fmt(r.comp[k])} <small>cm</small></div></div>`;
       lp.appendChild(el);
     }
+  }
+
+  // Calibração pessoal: fator = fita ÷ valor bruto do scanner, por tipo de medida (vale para os dois lados).
+  const baseMedida = k => k.replace(/_(dir|esq)$/, '');
+  function calibrar(k, c, fita) {
+    if (!c || !(fita > 0)) return;
+    const f = fita / c.cmBruto;
+    if (f < 0.8 || f > 1.25) {
+      toast('Diferença grande demais (' + fmt(Math.round((c.cmBruto / fita - 1) * 1000) / 10) + '%) para calibrar. Isso indica erro no escaneamento: refaça com braços mais abertos e pés afastados.', true);
+      return;
+    }
+    cfg.calibracao = Object.assign({}, cfg.calibracao || {}, { [baseMedida(k)]: Math.round(f * 10000) / 10000 });
+    if (!gravarJSON(LS_CFG, cfg)) { toast('ERRO: não consegui salvar a calibração.', true); return; }
+    renderMedidas(); toast('Calibrado. Vale para os próximos escaneamentos também.');
+  }
+  function removerCalibracao(k) {
+    const c2 = Object.assign({}, cfg.calibracao || {}); delete c2[baseMedida(k)]; cfg.calibracao = c2;
+    if (!gravarJSON(LS_CFG, cfg)) { toast('ERRO: não consegui salvar.', true); return; }
+    renderMedidas(); toast('Calibração removida.');
   }
 
   function desenharSil(sel, img, ag, vista) {
@@ -637,12 +665,15 @@
   }
 
   function dadosExportacao() {
-    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm);
+    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm, cfg.calibracao);
     const circ = {}; for (const k in r.circ) circ[k] = r.circ[k] ? r.circ[k].cm : null;
     return {
       formato: 'anatomotion-medidas', versao: 1, origem: 'AnatoScan ' + APP_VERSION,
       data: ultimo.data, unidade: 'cm', alturaCm: ultimo.alturaCm,
-      circunferencias: circ, comprimentos: r.comp, perfilTronco: r.perfilTronco, avisos: r.avisos
+      circunferencias: circ, comprimentos: r.comp, perfilTronco: r.perfilTronco, avisos: r.avisos,
+      larguras: Object.fromEntries(Object.entries(r.circ).map(([k, c]) => [k, c ? c.largura : null])),
+      profundidades: Object.fromEntries(Object.entries(r.circ).map(([k, c]) => [k, c && c.profundidade != null ? c.profundidade : null])),
+      calibracao: Object.assign({}, cfg.calibracao || {})
     };
   }
   function exportar() {
