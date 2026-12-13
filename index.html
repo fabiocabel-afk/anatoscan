@@ -40,6 +40,26 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
 .btn.pri{background:var(--roxo)}
 .btn.pri:active{background:var(--roxo-escuro)}
 .btn.sec{background:var(--card2);border:1px solid var(--borda)}
+#folgas{display:flex;gap:10px;margin-top:10px}
+#folgas span{flex:1;text-align:center;padding:8px 6px;border-radius:10px;font-weight:800;font-size:15px;background:#ffffff18}
+#folgas span.bom{background:#99CC3333;color:#d6f0a6}
+#folgas span.ruim{background:#EC357D33;color:#ffb3cf}
+.btn.perigo{background:#3a1424;border:1px solid #EC357D66;color:#ffb3cf}
+.hist{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--borda);border-radius:14px;padding:12px;margin-top:10px;cursor:pointer}
+.hist img{width:54px;height:96px;object-fit:contain;background:#1b1522;border-radius:8px;flex:0 0 54px}
+.hist .t1{font-weight:700;font-size:15px}
+.hist .t2{font-size:13px;color:var(--suave);margin-top:4px;line-height:1.45}
+.vazio{color:var(--suave);font-size:14px;text-align:center;padding:30px 10px}
+.sils canvas{cursor:zoom-in}
+#visor{position:fixed;inset:0;background:#0d0a10;z-index:30;display:flex;flex-direction:column}
+.visorBarra{display:flex;align-items:center;justify-content:space-between;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;font-weight:700}
+.visorBarra div{display:flex;gap:8px}
+#visorArea{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;text-align:center}
+#visorCanvas{height:100%;width:auto;display:inline-block}
+#confirmar{position:fixed;inset:0;background:#000a;z-index:40;display:flex;align-items:center;justify-content:center;padding:20px}
+#confirmar .caixa{background:var(--card);border:1px solid var(--borda);border-radius:16px;padding:18px;max-width:420px;width:100%;font-size:15px;line-height:1.4}
+#confirmar .acoes{display:flex;gap:10px}
+#confirmar .acoes .btn{margin-top:16px}
 .erro{color:var(--rosa);font-size:14px;margin-top:8px;min-height:18px}
 /* scanner */
 #telaScanner{position:fixed;inset:0;background:#000;z-index:5}
@@ -122,7 +142,7 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
       </div>
       <div class="erro" id="erroInicio"></div>
       <button class="btn pri" id="btnComecar"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 7h3l2-3h6l2 3h3v13H4z" fill="#fff"/><circle cx="12" cy="13" r="4" fill="#642A90"/></svg>Começar escaneamento</button>
-      <button class="btn sec" id="btnUltimo" style="display:none">Ver último resultado</button>
+      <button class="btn sec" id="btnHistorico">Histórico de escaneamentos</button>
     </div>
   </div>
 </section>
@@ -133,12 +153,12 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
   <div class="barra">
     <button class="icbtn" id="btnCancelar" aria-label="Cancelar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
     <div class="etapas" id="etapas"><i></i><i></i><i></i><i></i><i></i></div>
-    <button class="icbtn" id="btnGirar" aria-label="Girar imagem"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round"/><path d="M20 3v5h-5" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     <button class="icbtn" id="btnVoz" aria-label="Voz"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z" fill="#fff"/><path id="ondaVoz" d="M15 8a5 5 0 0 1 0 8M17.5 5.5a8.5 8.5 0 0 1 0 13" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button>
   </div>
   <div class="rodape">
     <div id="nomeEtapa">Enquadrar</div>
     <div id="instrucao">Preparando…</div>
+    <div id="folgas" style="display:none"><span id="folgaDir"></span><span id="folgaEsq"></span></div>
     <div class="prog" id="prog"><b></b></div>
     <div id="avisoCam" style="display:none">Este aparelho só entregou a imagem deitada: vai ser preciso ficar mais longe.</div>
     <div class="linhaInfo"><div id="infoCam"></div><button id="btnDiag">Diagnóstico</button></div>
@@ -168,8 +188,38 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
     <button class="btn pri" id="btnExportar"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5" stroke="#fff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="4" y="18" width="16" height="3" rx="1" fill="#fff"/></svg>Exportar para o AnatoMotion</button>
     <button class="btn sec" id="btnCopiar">Copiar medidas</button>
     <button class="btn sec" id="btnNovo">Novo escaneamento</button>
+    <button class="btn sec" id="btnVerHistorico">Histórico</button>
+    <button class="btn perigo" id="btnExcluir">Excluir este escaneamento</button>
   </div>
 </section>
+
+<!-- HISTÓRICO -->
+<section class="tela" id="telaHistorico">
+  <header class="topo"><div class="logo">Anato<span>Scan</span></div><div class="ver">Histórico</div></header>
+  <div class="wrap">
+    <div id="listaHist"></div>
+    <div class="secao">Cópia de segurança</div>
+    <div class="info" style="font-size:13px;color:var(--suave);margin-top:4px">Os escaneamentos ficam guardados só neste aparelho. Faça backup de vez em quando: se os dados do navegador forem apagados, o histórico some.</div>
+    <button class="btn sec" id="btnBackup">Fazer backup (arquivo)</button>
+    <button class="btn sec" id="btnRestaurar">Restaurar backup</button>
+    <input type="file" id="arqRestaurar" accept=".json,application/json" style="display:none">
+    <button class="btn pri" id="btnVoltarHist">Voltar</button>
+  </div>
+</section>
+
+<!-- VISOR DA SILHUETA -->
+<div id="visor" style="display:none">
+  <div class="visorBarra"><span id="visorTitulo">Frente</span><div>
+    <button class="icbtn" id="zoomMenos" aria-label="Diminuir"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 12h14" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
+    <button class="icbtn" id="zoomMais" aria-label="Aumentar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
+    <button class="icbtn" id="visorFechar" aria-label="Fechar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
+  </div></div>
+  <div id="visorArea"><canvas id="visorCanvas"></canvas></div>
+</div>
+
+<!-- CONFIRMAÇÃO -->
+<div id="confirmar" style="display:none"><div class="caixa"><div id="confirmarTexto"></div>
+  <div class="acoes"><button class="btn sec" id="confNao">Cancelar</button><button class="btn perigo" id="confSim">Excluir</button></div></div></div>
 
 <div id="toast"></div>
 <script src="medidas.js"></script>

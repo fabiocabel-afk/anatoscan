@@ -116,6 +116,66 @@
     return r;
   }
 
+  // Para que lado a pessoa está virada (imagem sem espelho): nariz à direita do ombro → lado DIREITO
+  // do corpo fica para a câmera. Retorna 'dir' | 'esq' | null.
+  function ladoPerto(P, T) {
+    const dx = P.NOSE.x - (P.SH_L.x + P.SH_R.x) / 2;
+    if (Math.abs(dx) < 0.05 * T) return null;
+    return dx > 0 ? 'dir' : 'esq';
+  }
+  // Braço esticado para frente (punho na altura do ombro e longe dele na horizontal).
+  function estaLevantado(P, suf, T) {
+    const SH = P['SH' + suf], WR = P['WR' + suf];
+    return Math.abs(WR.y - SH.y) < 0.35 * T && Math.abs(WR.x - SH.x) > 0.6 * T;
+  }
+  // Qual braço levantado medir: o do lado da câmera; se só o outro estiver levantado, ele.
+  function bracoLevantado(P, T) {
+    const lp = ladoPerto(P, T);
+    const perto = lp === 'esq' ? '_L' : '_R', longe = perto === '_R' ? '_L' : '_R';
+    if (estaLevantado(P, perto, T)) return perto;
+    if (estaLevantado(P, longe, T)) return longe;
+    return null;
+  }
+  // Braço na horizontal: o lado de CIMA fica livre; se o de baixo for muito maior, encostou em algo.
+  function livreEmCima(m, a, b, t) {
+    const r = perpendicular(m, a, b, t);
+    if (!r) return null;
+    const posCima = r.ny < 0;
+    const cima = posCima ? r.pos : r.neg, baixo = posCima ? r.neg : r.pos;
+    if (baixo > cima * 1.8 + 1.5) {
+      r.encostado = true; r.w = 2 * cima;
+      r.a = { x: r.p.x + r.nx * cima, y: r.p.y + r.ny * cima };
+      r.b = { x: r.p.x - r.nx * cima, y: r.p.y - r.ny * cima };
+    }
+    return r;
+  }
+
+  /* Distância (px) entre cada braço e o tronco, de frente: menor vão no cotovelo, meio do antebraço e punho. */
+  function folgaBracos(m, lm) {
+    const P = pontos(lm, m.w, m.h);
+    const sh = meio(P.SH_L, P.SH_R), hp = meio(P.HIP_L, P.HIP_R), T = hp.y - sh.y;
+    if (T < 10) return null;
+    const centroX = f => f <= 0 ? sh.x : f >= 1 ? hp.x : sh.x + (hp.x - sh.x) * f;
+    const res = {};
+    for (const [lado, s] of [['esq', '_L'], ['dir', '_R']]) {
+      const EL = P['EL' + s], WR = P['WR' + s];
+      let menor = Infinity;
+      for (const p of [EL, interp(EL, WR, 0.5), WR]) {
+        const f = (p.y - sh.y) / T;
+        if (f < 0.2 || f > 1.3) continue;
+        const tr = trecho(m, p.y, centroX(f));
+        if (!tr) continue;
+        if (p.x >= tr.x0 - 1 && p.x <= tr.x1 + 1) { menor = 0; break; }
+        const ar = trecho(m, p.y, p.x);
+        if (!ar) continue;
+        const vao = p.x > tr.x1 ? ar.x0 - tr.x1 - 1 : tr.x0 - ar.x1 - 1;
+        menor = Math.min(menor, Math.max(0, vao));
+      }
+      res[lado] = menor === Infinity ? null : menor;
+    }
+    return res;
+  }
+
   function faixa(t0, t1, modo, medir) {
     let melhor = null; const todos = [];
     for (let t = t0; t <= t1 + 1e-9; t += 0.025) {
@@ -209,6 +269,17 @@
       }
       esc.ombros = dist(P.SH_L, P.SH_R) / H;
       esc.quadrilLarg = dist(P.HIP_L, P.HIP_R) / H;
+    } else if (vista === 'braco') {
+      // Braço esticado para FRENTE, de lado para a câmera: mede a espessura vista de lado.
+      const suf = bracoLevantado(P, T);
+      if (!suf) return { ok: false, motivo: 'bracoAbaixado' };
+      const SH = P['SH' + suf], EL = P['EL' + suf], WR = P['WR' + suf];
+      const br = livreEmCima(m, SH, EL, 0.5);
+      const ab = faixa(0.1, 0.4, 'max', t => livreEmCima(m, EL, WR, t));
+      const pu = proporcional(faixa(0.85, 0.95, 'mediana', t => livreEmCima(m, EL, WR, t)), ab, 0.45, 0.85);
+      esc.braco = n(br); esc.antebraco = n(ab); esc.punho = n(pu);
+      esc.bracoComp = (dist(SH, EL) + dist(EL, WR)) / H;
+      membros.braco = br; membros.antebraco = ab; membros.punho = pu;
     } else {
       const vis = s => P['HIP' + s].v + P['KN' + s].v + P['AN' + s].v;
       const s = vis('_L') >= vis('_R') ? '_L' : '_R';
@@ -263,7 +334,7 @@
     esc.pescoco = pMin;
 
     return {
-      ok: true, vista, H, topo: lv.topo, base: lv.base, yS, yH, T,
+      ok: true, vista, H, topo: lv.topo, base: lv.base, yS, yH, T, ladoPerto: vista === 'frente' ? null : ladoPerto(P, T),
       perfil, virilha, faixaPescoco: pescoco, esc, avisos: Array.from(new Set(avisos)),
       razaoOmbros: dist(P.SH_L, P.SH_R) / T,
       desenho: { w: m.w, h: m.h, linhas, pescocoIdx: pIdx, membros }
@@ -296,6 +367,7 @@
     const ultimo = lista[lista.length - 1];
     return {
       vista: ultimo.vista, quadros: lista.length, perfil, esc,
+      ladoPerto: (() => { const c = { dir: 0, esq: 0 }; lista.forEach(a => { if (a.ladoPerto) c[a.ladoPerto]++; }); return c.dir || c.esq ? (c.dir >= c.esq ? 'dir' : 'esq') : null; })(),
       virilha: mediana(lista.map(a => a.virilha)),
       razaoOmbros: mediana(lista.map(a => a.razaoOmbros)),
       avisos: Array.from(avisos), desenho: ultimo.desenho, yS: ultimo.yS, T: ultimo.T
@@ -310,8 +382,9 @@
   const r1 = v => (v == null || !isFinite(v) ? null : Math.round(v * 10) / 10);
 
   /* Converte frente + lado em centímetros. */
-  function calcular(frente, lado, alturaCm, calib) {
-    calib = calib || {};
+  function calcular(frente, lado, alturaCm, calib, extra) {
+    calib = calib || {}; extra = extra || {};
+    const bracosLado = extra.bracos || {};
     const k = alturaCm;
     const avisos = [];
     const circ = {}, comp = {}, niveis = {};
@@ -346,9 +419,13 @@
     } else circ.pescoco = null;
 
     for (const lad of ['dir', 'esq']) {
+      const bl = bracosLado[lad];
       for (const p of ['braco', 'antebraco', 'punho']) {
-        const w = fe[p + '_' + lad];
-        circ[p + '_' + lad] = w == null ? null : { cm: r1(Math.PI * w * k), largura: r1(w * k), metodo: 'frente (seção redonda)' };
+        const w = fe[p + '_' + lad], d = bl && bl.esc ? bl.esc[p] : null;
+        if (w == null) { circ[p + '_' + lad] = null; continue; }
+        circ[p + '_' + lad] = (d != null && d / w >= 0.6 && d / w <= 1.7)
+          ? { cm: r1(elipse(w, d) * k), largura: r1(w * k), profundidade: r1(d * k), metodo: 'frente+lado' }
+          : { cm: r1(Math.PI * w * k), largura: r1(w * k), metodo: 'frente (seção redonda)' };
       }
       for (const p of ['coxa', 'panturrilha', 'tornozelo']) {
         const w = fe[p + '_' + lad], d = le[p];
@@ -405,7 +482,7 @@
     return { circ, comp, niveis, perfilTronco, avisos };
   }
 
-  const api = { L, GRADE, NG, idxDe, fDe, Mascara, pontos, trecho, perpendicular, faixa, limitesVerticais,
+  const api = { L, GRADE, NG, idxDe, fDe, Mascara, pontos, trecho, perpendicular, faixa, limitesVerticais, folgaBracos, ladoPerto, estaLevantado, bracoLevantado,
     anguloBraco, analisar, agregar, calcular, elipse, mediana, dist, meio };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Medidas = api;

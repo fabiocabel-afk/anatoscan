@@ -1,18 +1,19 @@
-/* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
+/* AnatoScan — fluxo do escaneamento: câmera, voz, etapas, histórico e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.5';
+  const APP_VERSION = '1.1.0';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
-  const N_CAPTURAS = 12;          // quadros parados usados em cada vista
+  const N_CAPTURAS = 12;          // quadros parados usados em cada captura
+  const FOLGA_MIN_CM = 5;         // distância mínima braço–corpo, de frente
   const LS_CFG = 'anatoscan.cfg';
-  const LS_ULTIMO = 'anatoscan.ultimo';
+  const LS_ULTIMO = 'anatoscan.ultimo'; // formato antigo (até 1.0.5), migrado para o histórico
   const PROC_ALTURA = 640;        // altura (px) da imagem processada
 
   $('#versao').textContent = 'v' + APP_VERSION;
 
-  // ---------- armazenamento (com verificação: erro de gravação é tratado como grave) ----------
+  // ---------- armazenamento simples (configurações) ----------
   function lerJSON(chave) { try { const s = localStorage.getItem(chave); return s ? JSON.parse(s) : null; } catch (e) { return null; } }
   function gravarJSON(chave, obj) {
     try {
@@ -21,13 +22,68 @@
       return localStorage.getItem(chave) === s;
     } catch (e) { return false; }
   }
-  const cfg = Object.assign({ alturaCm: null, camera: 'user' }, lerJSON(LS_CFG) || {});
+  const cfg = Object.assign({ alturaCm: null, camera: 'user', calibracao: {}, camCfg: {} }, lerJSON(LS_CFG) || {});
 
   function toast(msg, erro) {
     const t = $('#toast'); t.textContent = msg; t.className = 'vis' + (erro ? ' erro' : '');
-    clearTimeout(toast._t); toast._t = setTimeout(() => { t.className = ''; }, erro ? 5000 : 2500);
+    clearTimeout(toast._t); toast._t = setTimeout(() => { t.className = ''; }, erro ? 6000 : 2500);
   }
-  function mostrarTela(id) { document.querySelectorAll('.tela').forEach(t => t.classList.toggle('ativa', t.id === id)); }
+  function mostrarTela(id) { document.querySelectorAll('.tela').forEach(t => t.classList.toggle('ativa', t.id === id)); window.scrollTo(0, 0); }
+
+  // ---------- histórico (IndexedDB: banco do navegador, só neste aparelho) ----------
+  const Hist = {
+    db: null,
+    abrir() {
+      if (this.db) return Promise.resolve(this.db);
+      return new Promise((ok, falha) => {
+        const r = indexedDB.open('anatoscan', 1);
+        r.onupgradeneeded = () => { r.result.createObjectStore('escaneamentos', { keyPath: 'id' }); };
+        r.onsuccess = () => { this.db = r.result; ok(this.db); };
+        r.onerror = () => falha(r.error);
+      });
+    },
+    async tx(modo, fn) {
+      const db = await this.abrir();
+      return new Promise((ok, falha) => {
+        const t = db.transaction('escaneamentos', modo), st = t.objectStore('escaneamentos');
+        let res; const req = fn(st); if (req) req.onsuccess = () => { res = req.result; };
+        t.oncomplete = () => ok(res); t.onerror = () => falha(t.error); t.onabort = () => falha(t.error || new Error('abortado'));
+      });
+    },
+    // Grava e confere lendo de volta (erro de gravação é tratado como grave).
+    async salvar(rec) {
+      await this.tx('readwrite', st => st.put(rec));
+      const volta = await this.ler(rec.id);
+      if (!volta || volta.data !== rec.data || volta.alturaCm !== rec.alturaCm) throw new Error('conferência falhou');
+      return true;
+    },
+    ler(id) { return this.tx('readonly', st => st.get(id)); },
+    listar() { return this.tx('readonly', st => st.getAll()).then(l => (l || []).sort((a, b) => (a.data < b.data ? 1 : -1))); },
+    excluir(id) { return this.tx('readwrite', st => st.delete(id)); }
+  };
+  function pedirPersistencia() { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { }); } catch (e) { } }
+  const novoId = () => 'scan-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+  function dataURLparaBlob(u) {
+    if (!u || typeof u !== 'string' || !u.startsWith('data:')) return null;
+    const [cab, dados] = u.split(','); const tipo = (cab.match(/data:([^;]+)/) || [])[1] || 'image/png';
+    const bin = atob(dados); const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new Blob([arr], { type: tipo });
+  }
+  function blobParaDataURL(b) {
+    return new Promise(ok => { if (!b) return ok(null); const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => ok(null); r.readAsDataURL(b); });
+  }
+  // Migra o "último resultado" do formato antigo para o histórico (só apaga o antigo depois de conferir).
+  async function migrarAntigo() {
+    const u = lerJSON(LS_ULTIMO);
+    if (!u || !u.frente) return;
+    try {
+      const rec = { id: 'scan-migrado-' + (u.data || Date.now()), data: u.data || new Date().toISOString(), alturaCm: u.alturaCm, versao: u.versao || 'antiga',
+        frente: u.frente, lado: u.lado, bracos: {}, imgFrente: dataURLparaBlob(u.imgFrente), imgLado: dataURLparaBlob(u.imgLado) };
+      await Hist.salvar(rec);
+      localStorage.removeItem(LS_ULTIMO);
+    } catch (e) { /* mantém o antigo onde está */ }
+  }
 
   // ---------- voz e bipes ----------
   const Voz = {
@@ -80,18 +136,26 @@
     zerar() { this.chave = null; this.cand = null; }
   };
 
-  // ---------- estado do escaneamento ----------
-  const ETAPAS = { enquadrar: 0, posicao: 1, frente: 2, girar: 3, lado: 4, pronto: 5 };
-  const NOMES = ['Enquadrar', 'Posição', 'Frente', 'Girar', 'Lado', 'Pronto'];
+  // ---------- etapas ----------
+  // frente → girar1 → bracos2 → lado1 (tronco) → umBraco1 → girar2 → umBraco2 → pronto
+  const BARRA = { enquadrar: 0, posicao: 1, frente: 1, girar1: 2, bracos2: 2, lado1: 2, umBraco1: 3, girar2: 4, umBraco2: 4, pronto: 5 };
+  const NOMES = { enquadrar: 'Enquadrar', posicao: 'De frente', frente: 'De frente', girar1: 'Girar', bracos2: 'De lado', lado1: 'De lado',
+    umBraco1: 'Braço 1', girar2: 'Outro lado', umBraco2: 'Braço 2', pronto: 'Pronto' };
+  const CAPTURA = { frente: 1, lado1: 1, umBraco1: 1, umBraco2: 1 };
+  const nomeLado = l => (l === 'dir' ? 'direito' : 'esquerdo');
+  const outro = l => (l === 'dir' ? 'esq' : 'dir');
+  const sufixo = l => (l === 'dir' ? '_R' : '_L');
   let S = null;
   function novoEstado() {
-    return { estado: 'enquadrar', enqOk: false, falhas: 0, capt: [], paradoDesde: null, anterior: null, frente: null, lado: null, razaoFrente: null, imgFrente: null, imgLado: null };
+    return { estado: 'enquadrar', enqOk: false, falhas: 0, capt: [], paradoDesde: null, anterior: null,
+      frente: null, lado: null, bracos: {}, razaoFrente: null, perto1: null, imgFrente: null, imgLado: null };
   }
   function irPara(estado) {
-    S.estado = estado; S.capt = []; S.paradoDesde = null;
-    const e = ETAPAS[estado];
+    S.estado = estado; S.capt = []; S.paradoDesde = null; S.falhas = 0;
+    const e = BARRA[estado];
     document.querySelectorAll('#etapas i').forEach((el, i) => { el.className = i < e ? 'feito' : i === e ? 'atual' : ''; });
-    $('#nomeEtapa').textContent = NOMES[e];
+    $('#nomeEtapa').textContent = NOMES[estado];
+    $('#folgas').style.display = (estado === 'posicao' || estado === 'frente') ? '' : 'none';
     progresso(0);
   }
   function progresso(p) {
@@ -101,7 +165,7 @@
 
   const PONTOS_MOV = [0, 11, 12, 23, 24, 25, 26, 27, 28];
   function movimento(lm) {
-    if (!S.anterior) { S.anterior = lm; return 1; }
+    if (!S.anterior) { S.anterior = lm.map(p => ({ x: p.x, y: p.y })); return 1; }
     const t = Math.abs(((lm[23].y + lm[24].y) - (lm[11].y + lm[12].y)) / 2) || 0.2;
     let soma = 0;
     for (const i of PONTOS_MOV) soma += Math.hypot(lm[i].x - S.anterior[i].x, lm[i].y - S.anterior[i].y);
@@ -109,9 +173,9 @@
     return soma / PONTOS_MOV.length / t;
   }
 
-  // Enquadramento pelos pontos do corpo (nariz, ombros, pés), com folga depois de enquadrado
-  // para não ficar alternando entre "aproxime" e "afaste".
-  function enquadramento(m, P, lm) {
+  // Enquadramento pelos pontos do corpo, com folga depois de enquadrado.
+  // lateral=false (de lado): não exige centro — a pessoa pode ficar de um lado para caber o braço.
+  function enquadramento(m, P, lm, lateral) {
     const vis = i => (lm[i].visibility == null ? 1 : lm[i].visibility) >= 0.5;
     const par = (a, b) => vis(a) || vis(b);
     if (!vis(0) && !par(11, 12)) return { ok: false, chave: 'cabeca', msg: 'Não estou vendo sua cabeça e seus ombros. Afaste-se um pouco.' };
@@ -120,41 +184,79 @@
     const sh = M.meio(P.SH_L, P.SH_R), hp = M.meio(P.HIP_L, P.HIP_R);
     const T = Math.abs(hp.y - sh.y);
     const pescoco = Math.max(sh.y - P.NOSE.y, T * 0.2);
-    const topo = P.NOSE.y - 0.75 * pescoco; // topo da cabeça estimado
+    const topo = P.NOSE.y - 0.75 * pescoco;
     const pes = [P.HEEL_L, P.HEEL_R, P.FT_L, P.FT_R].filter(p => p.v >= 0.5).map(p => p.y);
     const base = (pes.length ? Math.max.apply(null, pes) : Math.max(P.AN_L.y, P.AN_R.y) + 0.03 * m.h) + 0.01 * m.h;
     const folga = !!(S && S.enqOk);
     if (topo < (folga ? -0.03 : 0.005) * m.h) return { ok: false, chave: 'topo', msg: 'Sua cabeça está cortada. Afaste-se um pouco.' };
     if (base > (folga ? 1.03 : 0.995) * m.h) return { ok: false, chave: 'base', msg: 'Seus pés estão cortados. Afaste-se um pouco.' };
     if (base - topo < (folga ? 0.40 : 0.48) * m.h) return { ok: false, chave: 'perto', msg: 'Aproxime-se um pouco da câmera.' };
-    const cx = (P.HIP_L.x + P.HIP_R.x) / 2 / m.w;
-    // imagem "crua": o lado esquerdo da imagem é o lado direito da pessoa
-    if (cx < (folga ? 0.2 : 0.3)) return { ok: false, chave: 'esq', msg: 'Dê um passo para a sua esquerda.' };
-    if (cx > (folga ? 0.8 : 0.7)) return { ok: false, chave: 'dir', msg: 'Dê um passo para a sua direita.' };
-    return { ok: true, T };
+    if (lateral) {
+      const cx = (P.HIP_L.x + P.HIP_R.x) / 2 / m.w;
+      // imagem "crua": o lado esquerdo da imagem é o lado direito da pessoa
+      if (cx < (folga ? 0.2 : 0.3)) return { ok: false, chave: 'esq', msg: 'Dê um passo para a sua esquerda.' };
+      if (cx > (folga ? 0.8 : 0.7)) return { ok: false, chave: 'dir', msg: 'Dê um passo para a sua direita.' };
+    } else if (Math.min(sh.x, hp.x) < 0.04 * m.w || Math.max(sh.x, hp.x) > 0.96 * m.w) {
+      return { ok: false, chave: 'borda', msg: 'Você está muito na beirada da imagem. Vá um pouco para o meio.' };
+    }
+    const lv = M.limitesVerticais(m, P, Math.max(T, 10));
+    const alturaPx = lv ? lv.base - lv.topo + 1 : base - topo;
+    return { ok: true, T, alturaPx };
   }
 
-  function poseFrente(P, T) {
-    const razao = M.dist(P.SH_L, P.SH_R) / T;
+  // De frente: braços afastados do corpo (em cm, usando a altura como régua) e pés afastados.
+  function poseFrente(m, P, lm, enq) {
+    const razao = M.dist(P.SH_L, P.SH_R) / enq.T;
     if (razao < 0.45) return { ok: false, chave: 'deFrente', msg: 'Fique de frente para a câmera.' };
+    const fb = M.folgaBracos(m, lm) || {};
+    const cmPx = (cfg.alturaCm || 170) / enq.alturaPx;
+    const cm = { dir: fb.dir == null ? null : fb.dir * cmPx, esq: fb.esq == null ? null : fb.esq * cmPx };
+    mostrarFolgas(cm);
     const aE = M.anguloBraco(P.SH_L, P.WR_L), aD = M.anguloBraco(P.SH_R, P.WR_R);
-    if (Math.min(aE, aD) < 28) return { ok: false, chave: 'abrirBracos', msg: 'Abra mais os braços, como um A, sem encostar no corpo.' };
-    if (Math.max(aE, aD) > 55) return { ok: false, chave: 'baixarBracos', msg: 'Abaixe um pouco os braços.' };
+    if (Math.max(aE, aD) > 55) return { ok: false, chave: 'baixarBracos', msg: 'Abaixe um pouco os braços, com as palmas viradas para as coxas.' };
+    const piores = ['dir', 'esq'].filter(l => cm[l] == null || cm[l] < FOLGA_MIN_CM);
+    if (piores.length) {
+      const l = piores.length === 2 ? (cm.dir == null ? 'dir' : cm.esq == null ? 'esq' : (cm.dir <= cm.esq ? 'dir' : 'esq')) : piores[0];
+      const quanto = cm[l] == null ? '' : ' Está a ' + Math.round(cm[l]) + ' centímetros.';
+      const msg = piores.length === 2 ? 'Afaste os dois braços do corpo, como um A, com as palmas viradas para as coxas.' + quanto
+        : 'Afaste o braço ' + nomeLado(l) + ' do corpo.' + quanto;
+      return { ok: false, chave: 'folga_' + piores.join(''), msg };
+    }
     const pes = M.dist(P.AN_L, P.AN_R) / Math.max(M.dist(P.HIP_L, P.HIP_R), 1);
     if (pes < 1.5) return { ok: false, chave: 'abrirPes', msg: 'Afaste mais os pés, um pouco além da largura dos ombros, sem as coxas se tocarem.' };
     if (pes > 2.8) return { ok: false, chave: 'fecharPes', msg: 'Aproxime um pouco os pés.' };
     return { ok: true, razao };
   }
+  function mostrarFolgas(cm) {
+    for (const l of ['dir', 'esq']) {
+      const el = $(l === 'dir' ? '#folgaDir' : '#folgaEsq');
+      const v = cm[l];
+      el.textContent = 'Braço ' + nomeLado(l) + ': ' + (v == null ? '?' : Math.round(v) + ' cm');
+      el.className = v != null && v >= FOLGA_MIN_CM ? 'bom' : 'ruim';
+    }
+  }
 
-  /* Núcleo: recebe um quadro (pontos + máscara) e avança as etapas.
-     t = tempo em ms (performance.now). Exposto para os testes. */
+  // De lado: perfil + braços.
+  const deLado = (P, T) => M.dist(P.SH_L, P.SH_R) / T < (S.razaoFrente || 0.7) * 0.35;
+  const caido = (P, suf, T) => P['WR' + suf].y > (P.SH_L.y + P.SH_R.y) / 2 + 0.5 * T;
+  function maoNaImagem(m, P, T) {
+    for (const s of ['_L', '_R']) {
+      if (!M.estaLevantado(P, s, T)) continue;
+      const EL = P['EL' + s], WR = P['WR' + s];
+      const mx = WR.x + (WR.x - EL.x) * 0.35;
+      if (mx < 0.01 * m.w || mx > 0.99 * m.w) return false;
+    }
+    return true;
+  }
+  const MSG_MAO = 'Sua mão está saindo da imagem. Dê um passo para trás, para longe da direção do braço.';
+
+  /* Núcleo: recebe um quadro (pontos + máscara) e avança as etapas. t = tempo em ms. Exposto para os testes. */
   function processarQuadro(lm, mask, W, H, t) {
     if (!S || S.estado === 'pronto') return;
     Diag.registrar(lm, mask, W, H, t);
     if (!lm || !mask) {
-      S.anterior = null; S.paradoDesde = null; S.capt = [];
-      if (S.estado === 'frente') irPara('posicao');
-      if (S.estado === 'lado') irPara('girar');
+      S.anterior = null; S.paradoDesde = null;
+      if (CAPTURA[S.estado]) { S.capt = []; progresso(0); }
       Instr.definir('semPessoa', 'Não estou vendo você. Fique em frente à câmera, a uns 2 a 3 metros.', t);
       desenharOverlay(null, null, W, H);
       return;
@@ -162,76 +264,92 @@
     const m = new M.Mascara(mask, W, H);
     const P = M.pontos(lm, W, H);
     desenharOverlay(lm, mask, W, H);
-    const enq = enquadramento(m, P, lm);
+    const lateral = S.estado === 'enquadrar' || S.estado === 'posicao' || S.estado === 'frente';
+    const enq = enquadramento(m, P, lm, lateral);
     S.enqOk = enq.ok;
     const mov = movimento(lm);
+    const e = S.estado;
 
-    switch (S.estado) {
-      case 'enquadrar':
-        if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
-        bipe(660, 0.12);
-        irPara('posicao');
-        Instr.definir('posA', 'Ótimo, estou te vendo inteiro. Abra um pouco os braços e afaste os pés.', t, true);
-        return;
+    if (e === 'enquadrar') {
+      if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
+      bipe(660, 0.12); irPara('posicao');
+      return Instr.definir('posA', 'Ótimo, estou te vendo inteiro. Afaste os braços do corpo, com as palmas viradas para as coxas, e afaste os pés.', t, true);
+    }
+    if (e === 'posicao' || e === 'frente') {
+      const p = enq.ok ? poseFrente(m, P, lm, enq) : enq;
+      if (!p.ok) { if (e === 'frente') irPara('posicao'); return Instr.definir(p.chave, p.msg, t); }
+      if (e === 'posicao') { irPara('frente'); return Instr.definir('paradoFrente', 'Perfeito. Fique parado assim.', t, true); }
+      if (!capturar(m, lm, mov, t, () => M.analisar(m, lm, 'frente'))) return;
+      S.frente = M.agregar(S.capt);
+      S.razaoFrente = S.frente && S.frente.razaoOmbros;
+      S.imgFrente = { mask: mask.slice(), W, H };
+      bipe(880, 0.2); irPara('girar1');
+      return Instr.definir('girar1', 'Frente pronta! Agora gire para a sua esquerda, até ficar de lado para mim.', t, true);
+    }
+    if (!enq.ok) { if (CAPTURA[e]) { S.capt = []; progresso(0); } return Instr.definir(enq.chave, enq.msg, t); }
+    const T = enq.T, lp = M.ladoPerto(P, T);
 
-      case 'posicao': {
-        if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
-        const p = poseFrente(P, enq.T);
-        if (!p.ok) return Instr.definir(p.chave, p.msg, t);
-        irPara('frente');
-        Instr.definir('paradoFrente', 'Perfeito. Fique parado assim.', t, true);
-        return;
+    if (e === 'girar1') {
+      if (!deLado(P, T) || !lp) return Instr.definir('girarMais', 'Continue girando devagar até ficar de lado.', t);
+      S.perto1 = lp; irPara('bracos2');
+      return Instr.definir('bracos2', 'Isso. Agora estique os dois braços para frente, na altura dos ombros, com as palmas viradas uma para a outra.', t, true);
+    }
+    if (e === 'bracos2' || e === 'lado1') {
+      const perto = sufixo(S.perto1), longe = sufixo(outro(S.perto1));
+      let erro = null;
+      if (!deLado(P, T) || lp !== S.perto1) erro = ['voltarLado', 'Fique de lado para mim, como antes.'];
+      else if (!M.estaLevantado(P, perto, T) && !M.estaLevantado(P, longe, T)) erro = ['bracosFrente', 'Estique os dois braços para frente, na altura dos ombros.'];
+      else if (caido(P, longe, T) && P['WR' + longe].v >= 0.5) erro = ['outroBraco', 'Levante também o braço ' + nomeLado(outro(S.perto1)) + ' para frente.'];
+      else if (!maoNaImagem(m, P, T)) erro = ['mao', MSG_MAO];
+      if (erro) { if (e === 'lado1') irPara('bracos2'); return Instr.definir(erro[0], erro[1], t); }
+      if (e === 'bracos2') { irPara('lado1'); return Instr.definir('paradoLado', 'Muito bem. Fique parado assim.', t, true); }
+      if (!capturar(m, lm, mov, t, () => M.analisar(m, lm, 'lado'))) return;
+      S.lado = M.agregar(S.capt);
+      S.imgLado = { mask: mask.slice(), W, H };
+      bipe(880, 0.2); irPara('umBraco1');
+      return Instr.definir('umBraco1', 'Agora abaixe o braço ' + nomeLado(outro(S.perto1)) + ' e deixe só o ' + nomeLado(S.perto1) + ' esticado, com as costas da mão para mim.', t, true);
+    }
+    if (e === 'umBraco1' || e === 'umBraco2') {
+      const alvo = e === 'umBraco1' ? S.perto1 : outro(S.perto1);
+      const perto = sufixo(alvo), longe = sufixo(outro(alvo));
+      let erro = null;
+      if (!deLado(P, T) || lp !== alvo) erro = e === 'umBraco1' ? ['voltarLado', 'Fique de lado para mim, como antes.'] : ['girar2', 'Vire para o outro lado, até ficar com o lado ' + nomeLado(alvo) + ' para mim.'];
+      else if (!M.estaLevantado(P, perto, T) && !M.estaLevantado(P, longe, T)) erro = ['umFrente_' + alvo, 'Estique o braço ' + nomeLado(alvo) + ' para frente, na altura do ombro.'];
+      else if (!caido(P, longe, T) && M.estaLevantado(P, longe, T) && M.estaLevantado(P, perto, T)) erro = ['abaixe_' + alvo, 'Abaixe o braço ' + nomeLado(outro(alvo)) + ' e deixe só o ' + nomeLado(alvo) + ' esticado.'];
+      else if (!maoNaImagem(m, P, T)) erro = ['mao', MSG_MAO];
+      if (erro) { if (S.capt.length) { S.capt = []; progresso(0); } return Instr.definir(erro[0], erro[1], t); }
+      if (!capturar(m, lm, mov, t, () => M.analisar(m, lm, 'braco'))) return;
+      const ag = M.agregar(S.capt);
+      S.bracos[alvo] = ag ? { vista: 'braco', esc: ag.esc, ladoPerto: ag.ladoPerto, quadros: ag.quadros, avisos: ag.avisos } : null;
+      bipe(e === 'umBraco1' ? 880 : 990, 0.25);
+      if (e === 'umBraco1') {
+        irPara('girar2');
+        return Instr.definir('girar2', 'Braço ' + nomeLado(alvo) + ' pronto! Agora vire para o outro lado, até ficar com o lado ' + nomeLado(outro(alvo)) + ' para mim.', t, true);
       }
-
-      case 'frente': {
-        const p = enq.ok ? poseFrente(P, enq.T) : enq;
-        if (!p.ok) { irPara('posicao'); return Instr.definir(p.chave, p.msg, t); }
-        if (!capturar(m, lm, mov, t, 'frente')) return;
-        S.frente = M.agregar(S.capt);
-        S.razaoFrente = S.frente && S.frente.razaoOmbros;
-        S.imgFrente = fotoSilhueta(mask, W, H);
-        bipe(880, 0.2);
-        irPara('girar');
-        Instr.definir('girar', 'Frente pronta! Agora gire devagar para a sua esquerda, até ficar de lado para mim.', t, true);
-        return;
-      }
-
-      case 'girar': {
-        if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
-        const razao = M.dist(P.SH_L, P.SH_R) / enq.T;
-        if (razao > (S.razaoFrente || 0.7) * 0.35) return Instr.definir('girarMais', 'Continue girando devagar até ficar de lado.', t);
-        irPara('lado');
-        Instr.definir('paradoLado', 'Isso. Fique parado de lado.', t, true);
-        return;
-      }
-
-      case 'lado': {
-        if (!enq.ok) { irPara('girar'); return Instr.definir(enq.chave, enq.msg, t); }
-        const razao = M.dist(P.SH_L, P.SH_R) / enq.T;
-        if (razao > (S.razaoFrente || 0.7) * 0.45) { irPara('girar'); return Instr.definir('girarMais', 'Gire mais um pouco, até ficar de lado.', t); }
-        if (!capturar(m, lm, mov, t, 'lado')) return;
-        S.lado = M.agregar(S.capt);
-        S.imgLado = fotoSilhueta(mask, W, H);
-        bipe(990, 0.3);
-        irPara('pronto');
-        Instr.definir('pronto', 'Escaneamento concluído. Pode voltar para o celular.', t, true);
-        concluir();
-        return;
-      }
+      irPara('pronto');
+      Instr.definir('pronto', 'Escaneamento concluído. Pode voltar para o celular.', t, true);
+      concluir();
+      return;
+    }
+    if (e === 'girar2') {
+      const alvo = outro(S.perto1);
+      if (!deLado(P, T) || lp !== alvo) return Instr.definir('girar2', 'Vire para o outro lado, até ficar com o lado ' + nomeLado(alvo) + ' para mim.', t);
+      irPara('umBraco2');
+      return Instr.definir('umBraco2', 'Agora estique só o braço ' + nomeLado(alvo) + ' para frente, com as costas da mão para mim.', t, true);
     }
   }
 
   // Junta quadros só enquanto a pessoa está parada. Retorna true quando completou.
-  function capturar(m, lm, mov, t, vista) {
+  function capturar(m, lm, mov, t, analisar) {
     if (mov > 0.02) {
       if (S.capt.length) { S.capt = []; progresso(0); }
       S.paradoDesde = null;
-      Instr.definir('parado_' + vista, 'Fique parado, por favor.', t);
+      Instr.definir('parado_' + S.estado, 'Fique parado, por favor.', t);
       return false;
     }
     if (S.paradoDesde == null) S.paradoDesde = t;
     if (t - S.paradoDesde < 500) return false;
-    const a = M.analisar(m, lm, vista);
+    const a = analisar();
     if (a.ok) { S.capt.push(a); S.falhas = 0; }
     else if (++S.falhas >= 8) Instr.definir('fundo', 'Não estou conseguindo separar seu corpo do fundo. Tente um fundo mais liso, com mais luz, e roupa de cor diferente da parede.', t);
     progresso(S.capt.length / N_CAPTURAS);
@@ -249,9 +367,7 @@
     if (!lm || !mask) return;
     if (!ovImg) ovImg = ovCtx.createImageData(W, H);
     const d = ovImg.data;
-    for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
-      d[j] = 154; d[j + 1] = 95; d[j + 2] = 208; d[j + 3] = mask[i] * 0.35;
-    }
+    for (let i = 0, j = 0; i < mask.length; i++, j += 4) { d[j] = 154; d[j + 1] = 95; d[j + 2] = 208; d[j + 3] = mask[i] * 0.35; }
     ovCtx.putImageData(ovImg, 0, 0);
     ovCtx.strokeStyle = '#99CC33'; ovCtx.lineWidth = 3; ovCtx.lineCap = 'round';
     for (const [a, b] of OSSOS) {
@@ -259,15 +375,16 @@
       ovCtx.beginPath(); ovCtx.moveTo(lm[a].x * W, lm[a].y * H); ovCtx.lineTo(lm[b].x * W, lm[b].y * H); ovCtx.stroke();
     }
   }
-  // Guarda só a silhueta (sem foto da pessoa), em meia resolução.
-  function fotoSilhueta(mask, W, H) {
-    const c = document.createElement('canvas'); c.width = W; c.height = H;
-    const x = c.getContext('2d'), img = x.createImageData(W, H);
-    for (let i = 0, j = 0; i < mask.length; i++, j += 4) { img.data[j] = 100; img.data[j + 1] = 42; img.data[j + 2] = 144; img.data[j + 3] = mask[i]; }
-    x.putImageData(img, 0, 0);
-    const c2 = document.createElement('canvas'); c2.width = Math.round(W / 2); c2.height = Math.round(H / 2);
-    c2.getContext('2d').drawImage(c, 0, 0, c2.width, c2.height);
-    return c2.toDataURL('image/png');
+  // Silhueta (nunca a foto) em PNG, resolução cheia, para o histórico.
+  function silhuetaBlob(sil) {
+    return new Promise(ok => {
+      if (!sil) return ok(null);
+      const c = document.createElement('canvas'); c.width = sil.W; c.height = sil.H;
+      const x = c.getContext('2d'), img = x.createImageData(sil.W, sil.H);
+      for (let i = 0, j = 0; i < sil.mask.length; i++, j += 4) { img.data[j] = 100; img.data[j + 1] = 42; img.data[j + 2] = 144; img.data[j + 3] = sil.mask[i]; }
+      x.putImageData(img, 0, 0);
+      c.toBlob(b => ok(b), 'image/png');
+    });
   }
 
   // ---------- diagnóstico (só pontos e silhueta, nunca a foto) ----------
@@ -288,7 +405,7 @@
         }
       } catch (e) { }
       this.quadros.push({
-        t: Math.round(t), estado: S && S.estado, instrucao: Instr.chave, W, H, rot,
+        t: Math.round(t), estado: S && S.estado, instrucao: Instr.chave, W, H,
         pontos: lm ? lm.map(p => [+p.x.toFixed(4), +p.y.toFixed(4), +(p.visibility == null ? 1 : p.visibility).toFixed(2)]) : null,
         mascara: png
       });
@@ -299,83 +416,84 @@
       try { conf = stream && stream.getVideoTracks()[0].getSettings(); } catch (e) { }
       const d = {
         tipo: 'anatoscan-diagnostico', versao: APP_VERSION, data: new Date().toISOString(), navegador: navigator.userAgent,
-        tela: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, orientacao: screen.orientation && screen.orientation.type, angulo: screen.orientation && screen.orientation.angle },
-        camera: { tentativas: tentativasCamera, video: { w: v.videoWidth, h: v.videoHeight }, configuracao: conf, rot, rotManual, quadro: quadro ? [quadro.width, quadro.height] : null },
+        tela: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, orientacao: screen.orientation && screen.orientation.type },
+        camera: { tentativas: tentativasCamera, video: { w: v.videoWidth, h: v.videoHeight }, configuracao: conf },
         quadros: this.quadros
       };
-      const blob = new Blob([JSON.stringify(d)], { type: 'application/json' });
-      const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-      a.download = 'anatoscan-diagnostico-' + d.data.slice(0, 19).replace(/[:T]/g, '-') + '.json';
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      baixar(new Blob([JSON.stringify(d)], { type: 'application/json' }), 'anatoscan-diagnostico-' + d.data.slice(0, 19).replace(/[:T]/g, '-') + '.json');
       toast('Diagnóstico salvo. Me envie esse arquivo.');
     }
   };
+  function baixar(blob, nome) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = nome;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
 
   // ---------- câmera + MediaPipe ----------
+  // O celular fica em pé (retrato). Na 1ª vez testamos as configurações da câmera e guardamos a que funcionou.
   let stream = null, pose = null, rodando = false, procCanvas = null, procCtx = null, canalAlfa = null, W = 0, H = 0;
-  // quadro = imagem da câmera já girada (é o que aparece na tela e vai para o detector)
-  let quadro = null, qCtx = null, rot = 0, rotManual = false, deitadoCont = 0, semPessoaDesde = null;
+  let quadro = null, qCtx = null;
   const tentativasCamera = [];
   const QUADRO_MAX = 1280;
-
+  const CANDIDATOS_CAMERA = [
+    { aspectRatio: { ideal: 9 / 16 }, width: { ideal: 1080 }, height: { ideal: 1920 } },
+    { width: { ideal: 720 }, height: { ideal: 1280 } },
+    { width: { ideal: 1440 }, height: { ideal: 1920 } },
+    { width: { ideal: 1280 }, height: { ideal: 720 } },
+    {}
+  ];
+  const telaEmPe = () => window.innerHeight >= window.innerWidth;
+  function pararStream(s) { try { s.getTracks().forEach(tr => tr.stop()); } catch (e) { } }
   function carregarScript(src) {
     return new Promise((ok, falha) => {
       const s = document.createElement('script'); s.src = src; s.onload = ok;
       s.onerror = () => falha(new Error('Não consegui carregar ' + src)); document.head.appendChild(s);
     });
   }
-
-  // Configurações tentadas, em ordem. Cada aparelho interpreta de um jeito:
-  // ficamos com a primeira que entregar imagem EM PÉ (mais alta que larga).
-  const CANDIDATOS_CAMERA = [
-    { aspectRatio: { ideal: 9 / 16 }, width: { ideal: 1080 }, height: { ideal: 1920 } },
-    { width: { ideal: 720 }, height: { ideal: 1280 } },
-    { width: { ideal: 1280 }, height: { ideal: 720 } },
-    { width: { ideal: 1440 }, height: { ideal: 1920 } },
-    {}
-  ];
-  const telaEmPe = () => window.innerHeight >= window.innerWidth;
-  function pararStream(s) { try { s.getTracks().forEach(tr => tr.stop()); } catch (e) { } }
-  // Mede o tamanho real da imagem (espera um pouco: alguns aparelhos giram depois do 1º quadro).
   function medirStream(s) {
     return new Promise(ok => {
       const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.srcObject = s;
       let feito = false;
       const fim = () => { if (feito) return; feito = true; const r = { w: v.videoWidth, h: v.videoHeight }; v.srcObject = null; ok(r); };
-      v.onloadeddata = () => setTimeout(fim, 600);
+      v.onloadeddata = () => setTimeout(fim, 300);
       v.play().catch(() => { });
-      setTimeout(fim, 3000);
+      setTimeout(fim, 2500);
     });
   }
   async function abrirStreamEmPe() {
     const querEmPe = telaEmPe();
+    const lembrado = cfg.camCfg[cfg.camera];
+    const ordem = CANDIDATOS_CAMERA.map((c, i) => i);
+    if (lembrado != null && lembrado < CANDIDATOS_CAMERA.length) { ordem.splice(ordem.indexOf(lembrado), 1); ordem.unshift(lembrado); }
     let reserva = null;
     tentativasCamera.length = 0;
-    for (const c of CANDIDATOS_CAMERA) {
+    for (const i of ordem) {
+      const c = CANDIDATOS_CAMERA[i];
       let s;
       try { s = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: cfg.camera }, c) }); }
       catch (e) {
         tentativasCamera.push({ pedido: c, erro: e && e.name });
         if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
-        continue; // configuração não suportada: tenta a próxima
+        continue;
       }
       const d = await medirStream(s);
       tentativasCamera.push({ pedido: c, w: d.w, h: d.h });
-      if (!querEmPe || d.h > d.w) { if (reserva) pararStream(reserva.s); return { s, w: d.w, h: d.h, emPe: d.h > d.w }; }
-      if (!reserva || d.h > reserva.h) { if (reserva) pararStream(reserva.s); reserva = { s, w: d.w, h: d.h, emPe: false }; }
+      if (!querEmPe || d.h > d.w) {
+        if (reserva) pararStream(reserva.s);
+        if (cfg.camCfg[cfg.camera] !== i) { cfg.camCfg = Object.assign({}, cfg.camCfg, { [cfg.camera]: i }); gravarJSON(LS_CFG, cfg); }
+        return { s, w: d.w, h: d.h };
+      }
+      if (!reserva || d.h > reserva.h) { if (reserva) pararStream(reserva.s); reserva = { s, w: d.w, h: d.h, i }; }
       else pararStream(s);
     }
     if (!reserva) throw new Error('camera');
     return reserva;
   }
-
   function prepararQuadro() {
     const v = $('#video'), vw = v.videoWidth, vh = v.videoHeight;
     if (!vw || !vh) return false;
-    const deitar = rot === 90 || rot === -90;
-    let qW = deitar ? vh : vw, qH = deitar ? vw : vh;
-    const e = Math.min(1, QUADRO_MAX / Math.max(qW, qH)); qW = Math.round(qW * e); qH = Math.round(qH * e);
+    const e = Math.min(1, QUADRO_MAX / Math.max(vw, vh)), qW = Math.round(vw * e), qH = Math.round(vh * e);
     if (!quadro) { quadro = $('#quadro'); qCtx = quadro.getContext('2d'); }
     if (quadro.width !== qW || quadro.height !== qH) { quadro.width = qW; quadro.height = qH; }
     const nW = Math.round(PROC_ALTURA * qW / qH);
@@ -383,53 +501,11 @@
       H = PROC_ALTURA; W = nW;
       procCanvas = document.createElement('canvas'); procCanvas.width = W; procCanvas.height = H;
       procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+      $('#infoCam').textContent = 'Câmera ' + vw + '×' + vh + (vh > vw ? ' · em pé' : ' · deitada');
+      $('#avisoCam').style.display = (telaEmPe() && vw > vh) ? '' : 'none';
     }
-    $('#infoCam').textContent = 'Câmera ' + vw + '×' + vh + (rot ? ' · girada ' + rot + '°' : '') + (qH > qW ? ' · em pé' : ' · deitada');
-    $('#avisoCam').style.display = (telaEmPe() && qW > qH) ? '' : 'none';
     return true;
   }
-  function desenharQuadro() {
-    const v = $('#video'), qW = quadro.width, qH = quadro.height;
-    qCtx.save();
-    if (rot === 90) { qCtx.translate(qW, 0); qCtx.rotate(Math.PI / 2); qCtx.drawImage(v, 0, 0, qH, qW); }       // esquerda vira topo
-    else if (rot === -90) { qCtx.translate(0, qH); qCtx.rotate(-Math.PI / 2); qCtx.drawImage(v, 0, 0, qH, qW); } // direita vira topo
-    else if (rot === 180) { qCtx.translate(qW, qH); qCtx.rotate(Math.PI); qCtx.drawImage(v, 0, 0, qW, qH); }
-    else qCtx.drawImage(v, 0, 0, qW, qH);
-    qCtx.restore();
-  }
-  const normRot = r => { r = ((r % 360) + 540) % 360 - 180; return r === -180 ? 180 : r; };
-  function girarPara(r, manual) {
-    rot = normRot(r); deitadoCont = 0; semPessoaDesde = null;
-    if (manual) rotManual = true;
-    if (S) { S.anterior = null; S.enqOk = false; }
-    prepararQuadro();
-  }
-  // Se a pessoa aparece deitada na imagem, gira a imagem sozinho.
-  function verificarRotacao(lm, t) {
-    if (rotManual) return false;
-    const v = $('#video');
-    if (!lm) {
-      if (S && S.jaViu) return false;
-      if (semPessoaDesde == null) semPessoaDesde = t;
-      // ninguém detectado ainda e imagem deitada com o celular em pé: experimenta as posições
-      if (t - semPessoaDesde > 3000 && telaEmPe() && v.videoWidth > v.videoHeight) {
-        const seq = [0, 90, -90]; girarPara(seq[(seq.indexOf(rot) + 1) % 3]); return true;
-      }
-      return false;
-    }
-    semPessoaDesde = null;
-    const vis = i => (lm[i].visibility == null ? 1 : lm[i].visibility) >= 0.5;
-    if (!(vis(11) || vis(12)) || !(vis(23) || vis(24))) return false;
-    const dx = ((lm[23].x + lm[24].x) - (lm[11].x + lm[12].x)) / 2 * quadro.width;
-    const dy = ((lm[23].y + lm[24].y) - (lm[11].y + lm[12].y)) / 2 * quadro.height;
-    let delta = 0;
-    if (Math.abs(dx) > 1.5 * Math.abs(dy)) delta = dx > 0 ? 90 : -90;  // cabeça à esquerda → gira horário
-    else if (dy < 0 && -dy > 1.5 * Math.abs(dx)) delta = 180;          // de cabeça para baixo
-    if (!delta) { deitadoCont = 0; if (S) S.jaViu = true; return false; }
-    if (++deitadoCont >= 4) { girarPara(rot + delta); return true; }
-    return false;
-  }
-
   async function iniciarCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Este navegador não libera a câmera. Abra pelo endereço https do app.');
     let r;
@@ -443,10 +519,8 @@
     await v.play().catch(() => { });
     await new Promise(ok => { if (v.videoWidth) ok(); else v.onloadedmetadata = () => ok(); });
     $('#palco').classList.toggle('espelho', cfg.camera === 'user');
-    rot = 0; rotManual = false; deitadoCont = 0; semPessoaDesde = null; procCanvas = null;
-    prepararQuadro();
+    procCanvas = null; prepararQuadro();
   }
-
   async function iniciarDetector() {
     $('#txtCarregando').textContent = 'Carregando o detector de corpo… (só na primeira vez demora mais)';
     if (!window.Pose) await carregarScript('vendor/pose/pose.js');
@@ -455,16 +529,14 @@
     pose.onResults(aoResultado);
     await pose.initialize();
   }
-
   function aoResultado(res) {
     const t = performance.now();
     const lm = res.poseLandmarks || null;
-    if (verificarRotacao(lm, t)) return;
     if (!lm || !res.segmentationMask) { processarQuadro(null, null, W, H, t); return; }
     procCtx.clearRect(0, 0, W, H);
     procCtx.drawImage(res.segmentationMask, 0, 0, W, H);
     const d = procCtx.getImageData(0, 0, W, H).data;
-    if (canalAlfa === null) { // descobre em qual canal vem a máscara
+    if (canalAlfa === null) {
       let minA = 255; for (let i = 3; i < d.length; i += 4) if (d[i] < minA) { minA = d[i]; if (minA < 255) break; }
       canalAlfa = minA < 255;
     }
@@ -472,17 +544,15 @@
     for (let i = 0, j = off; i < mask.length; i++, j += 4) mask[i] = d[j];
     processarQuadro(lm, mask, W, H, t);
   }
-
   async function laco() {
     if (!rodando) return;
     const v = $('#video');
     if (v.readyState >= 2 && prepararQuadro()) {
-      desenharQuadro();
+      qCtx.drawImage(v, 0, 0, quadro.width, quadro.height);
       try { await pose.send({ image: quadro }); } catch (e) { console.error(e); }
     }
     if (rodando) requestAnimationFrame(laco);
   }
-
   function pararCamera() {
     rodando = false;
     if (stream) { stream.getTracks().forEach(tr => tr.stop()); stream = null; }
@@ -499,12 +569,13 @@
     cfg.alturaCm = alt;
     if (!gravarJSON(LS_CFG, cfg)) toast('Atenção: não consegui salvar suas configurações neste aparelho.', true);
     try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { }
+    pedirPersistencia();
     Voz.falar('Vamos começar. Apoie o celular em pé e afaste-se até eu ver o seu corpo inteiro.');
     S = novoEstado(); Instr.zerar(); canalAlfa = null; Diag.quadros = [];
     mostrarTela('telaScanner'); irPara('enquadrar');
     $('#instrucao').textContent = 'Afaste-se até eu ver o seu corpo inteiro, da cabeça aos pés.';
     if (MODO_TESTE) { $('#carregando').style.display = 'none'; return; }
-    $('#carregando').style.display = 'flex';
+    $('#carregando').style.display = 'flex'; $('.giro').style.display = '';
     try {
       $('#txtCarregando').textContent = 'Abrindo a câmera…';
       await iniciarCamera();
@@ -521,7 +592,6 @@
       $('.giro').style.display = 'none';
     }
   }
-
   function cancelar() {
     pararCamera(); S = null;
     $('.giro').style.display = '';
@@ -530,27 +600,23 @@
   }
 
   // ---------- resultado ----------
-  let ultimo = null;
-  function concluir() {
+  let atual = null;      // escaneamento aberto
+  const urls = {};       // URLs das imagens abertas
+  async function concluir() {
     pararCamera();
     setTimeout(() => { if (window.__recarregarSePendente) window.__recarregarSePendente(); }, 3000);
-    ultimo = { data: new Date().toISOString(), alturaCm: cfg.alturaCm, frente: S.frente, lado: S.lado, imgFrente: S.imgFrente, imgLado: S.imgLado, versao: APP_VERSION };
-    salvarUltimo();
+    const rec = { id: novoId(), data: new Date().toISOString(), alturaCm: cfg.alturaCm, versao: APP_VERSION,
+      frente: S.frente, lado: S.lado, bracos: S.bracos, imgFrente: await silhuetaBlob(S.imgFrente), imgLado: await silhuetaBlob(S.imgLado) };
+    atual = rec;
+    try { await Hist.salvar(rec); }
+    catch (e) { toast('ERRO: não consegui salvar este escaneamento no aparelho. Exporte as medidas agora para não perder.', true); }
     setTimeout(() => mostrarResultado(), MODO_TESTE ? 0 : 1200);
-  }
-  function salvarUltimo() {
-    if (gravarJSON(LS_ULTIMO, ultimo)) return true;
-    // tenta sem as imagens (ocupam mais espaço)
-    const leve = Object.assign({}, ultimo, { imgFrente: null, imgLado: null });
-    if (gravarJSON(LS_ULTIMO, leve)) { toast('Medidas salvas, mas sem as imagens das silhuetas (pouco espaço no aparelho).', true); return true; }
-    toast('ERRO: não consegui salvar este resultado no aparelho. Exporte o arquivo agora para não perder.', true);
-    return false;
   }
 
   const ROTULOS = [
     ['pescoco', 'Pescoço', 'baixa'], ['peito', 'Peito (tórax)'], ['cintura', 'Cintura (parte mais fina)'], ['abdomen', 'Abdômen (altura do umbigo)'], ['quadril', 'Quadril'],
-    ['braco_dir', 'Braço direito', 'media'], ['braco_esq', 'Braço esquerdo', 'media'],
-    ['antebraco_dir', 'Antebraço direito', 'media'], ['antebraco_esq', 'Antebraço esquerdo', 'media'],
+    ['braco_dir', 'Braço direito'], ['braco_esq', 'Braço esquerdo'],
+    ['antebraco_dir', 'Antebraço direito'], ['antebraco_esq', 'Antebraço esquerdo'],
     ['punho_dir', 'Punho direito', 'baixa'], ['punho_esq', 'Punho esquerdo', 'baixa'],
     ['coxa_dir', 'Coxa direita'], ['coxa_esq', 'Coxa esquerda'],
     ['panturrilha_dir', 'Panturrilha direita'], ['panturrilha_esq', 'Panturrilha esquerda'],
@@ -559,26 +625,27 @@
   const ROT_COMP = [['larguraOmbros', 'Largura dos ombros'], ['larguraQuadril', 'Largura do quadril'], ['tronco', 'Tronco (ombro ao quadril)'],
     ['braco', 'Braço (ombro ao cotovelo)'], ['antebraco', 'Antebraço (cotovelo ao punho)'], ['coxa', 'Coxa (quadril ao joelho)'], ['perna', 'Perna (joelho ao tornozelo)']];
   const AVISOS = {
-    bracoEncostado: 'Os braços encostaram no corpo. Medi o braço pelo lado de fora e cortei o tronco na borda do braço, mas com os braços mais abertos fica mais preciso.',
+    bracoEncostado: 'Os braços encostaram no corpo. Medi o braço pelo lado de fora e cortei o tronco na borda do braço, mas com os braços mais afastados fica mais preciso.',
     coxasEncostadas: 'As coxas estavam encostadas: medi cada uma até o meio do corpo. Afastando mais os pés fica mais preciso.',
     semLado: 'A vista de lado não foi capturada: as medidas do tronco ficaram incompletas.',
     ladoIncompleto: 'Você talvez não estivesse totalmente de lado. Peito, cintura e quadril podem ter ficado imprecisos.'
   };
   const fmt = v => (v == null ? '—' : String(v).replace('.', ','));
+  const calcular = rec => M.calcular(rec.frente, rec.lado, rec.alturaCm, cfg.calibracao, { bracos: rec.bracos || {} });
 
   function mostrarResultado() {
-    if (!ultimo || !ultimo.frente) return;
+    if (!atual || !atual.frente) return;
     mostrarTela('telaResultado');
-    $('#alturaRes').value = ultimo.alturaCm;
-    $('#dataResultado').textContent = new Date(ultimo.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+    $('#alturaRes').value = atual.alturaCm;
+    $('#dataResultado').textContent = new Date(atual.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
     renderMedidas();
-    desenharSil('#silFrente', ultimo.imgFrente, ultimo.frente, 'frente');
-    desenharSil('#silLado', ultimo.imgLado, ultimo.lado, 'lado');
+    desenharSil($('#silFrente'), 'imgFrente', atual.frente);
+    desenharSil($('#silLado'), 'imgLado', atual.lado);
   }
 
   function renderMedidas() {
-    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm, cfg.calibracao);
-    ultimo._calc = r;
+    const r = calcular(atual);
+    atual._calc = r;
     const av = $('#avisos'); av.innerHTML = '';
     if (r.avisos.length) r.avisos.forEach(a => { const d = document.createElement('div'); d.className = 'aviso'; d.textContent = AVISOS[a] || a; av.appendChild(d); });
     else { const d = document.createElement('div'); d.className = 'ok-msg'; d.textContent = 'Escaneamento sem problemas detectados.'; av.appendChild(d); }
@@ -588,8 +655,10 @@
     lc.innerHTML = '';
     for (const [k, nome, prec] of ROTULOS) {
       const c = r.circ[k];
+      const soFrente = c && c.metodo && c.metodo.startsWith('frente (');
       const el = document.createElement('div'); el.className = 'med';
-      const chip = (prec === 'baixa' ? '<span class="chip baixa">precisão baixa</span>' : prec === 'media' ? '<span class="chip media">só de frente</span>' : '') +
+      const chip = (prec === 'baixa' ? '<span class="chip baixa">precisão baixa</span>' : '') +
+        (soFrente ? '<span class="chip media">só de frente</span>' : '') +
         (c && c.fator ? '<span class="chip calib">calibrado</span>' : '') +
         (c && c.naoConfiavel ? '<span class="chip ruim">não confiável</span>' : '') +
         (c && c.ladosDiferentes ? '<span class="chip baixa">conferir lados</span>' : '');
@@ -607,13 +676,13 @@
         sp.className = 'dif ' + (pct <= 3 ? 'bom' : pct <= 7 ? 'medio' : 'ruim');
         sp.textContent = (d > 0 ? '+' : '') + fmt(Math.round(d * 10) / 10) + ' cm (' + fmt(Math.round(pct * 10) / 10) + '%)';
       };
+      inp.addEventListener('input', atualizar); atualizar();
       const btnCal = el.querySelector('[data-cal]');
       const mostrarCal = () => { const v = parseFloat(String(inp.value).replace(',', '.')); btnCal.style.display = (v > 0 && c && c.cm != null && Math.abs(c.cm - v) >= 0.2) ? '' : 'none'; };
       inp.addEventListener('input', mostrarCal); mostrarCal();
       btnCal.addEventListener('click', () => calibrar(k, c, parseFloat(String(inp.value).replace(',', '.'))));
       const btnRem = el.querySelector('[data-rem]');
       if (btnRem) btnRem.addEventListener('click', () => removerCalibracao(k));
-      inp.addEventListener('input', atualizar); atualizar();
     }
     const lp = $('#listaComp'); lp.innerHTML = '';
     for (const [k, nome] of ROT_COMP) {
@@ -629,7 +698,7 @@
     if (!c || !(fita > 0)) return;
     const f = fita / c.cmBruto;
     if (f < 0.8 || f > 1.25) {
-      toast('Diferença grande demais (' + fmt(Math.round((c.cmBruto / fita - 1) * 1000) / 10) + '%) para calibrar. Isso indica erro no escaneamento: refaça com braços mais abertos e pés afastados.', true);
+      toast('Diferença grande demais (' + fmt(Math.round((c.cmBruto / fita - 1) * 1000) / 10) + '%) para calibrar. Isso indica erro no escaneamento: refaça com os braços afastados e os pés afastados.', true);
       return;
     }
     cfg.calibracao = Object.assign({}, cfg.calibracao || {}, { [baseMedida(k)]: Math.round(f * 10000) / 10000 });
@@ -642,36 +711,66 @@
     renderMedidas(); toast('Calibração removida.');
   }
 
-  function desenharSil(sel, img, ag, vista) {
-    const cv = $(sel), ctx = cv.getContext('2d');
-    if (!ag || !ag.desenho) { cv.width = 10; cv.height = 10; return; }
+  // Desenha a silhueta com as linhas de medida (miniatura e tela cheia usam o mesmo desenho).
+  function urlImagem(campo) {
+    const b = atual && atual[campo];
+    if (!b) return null;
+    if (urls[campo] && urls[campo].b === b) return urls[campo].u;
+    if (urls[campo]) URL.revokeObjectURL(urls[campo].u);
+    urls[campo] = { b, u: URL.createObjectURL(b) };
+    return urls[campo].u;
+  }
+  function desenharSil(cv, campo, ag) {
+    const ctx = cv.getContext('2d');
+    if (!ag || !ag.desenho) { cv.width = 10; cv.height = 10; return Promise.resolve(); }
     const D = ag.desenho; cv.width = D.w; cv.height = D.h;
     ctx.fillStyle = '#1b1522'; ctx.fillRect(0, 0, D.w, D.h);
     const linhas = () => {
-      const niv = (ultimo._calc && ultimo._calc.niveis) || {};
-      ctx.lineWidth = 3; ctx.lineCap = 'round';
+      const niv = (atual._calc && atual._calc.niveis) || {};
+      ctx.lineWidth = Math.max(2, D.h / 220); ctx.lineCap = 'round';
       ctx.strokeStyle = '#99CC33';
-      for (const nome of ['peito', 'cintura', 'quadril']) {
+      for (const nome of ['peito', 'cintura', 'abdomen', 'quadril']) {
         if (niv[nome] == null) continue;
         const L = D.linhas[M.idxDe(niv[nome])]; if (!L) continue;
         ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke();
       }
       if (D.pescocoIdx != null && D.linhas[D.pescocoIdx]) { const L = D.linhas[D.pescocoIdx]; ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke(); }
       ctx.strokeStyle = '#FF9901';
-      for (const k in D.membros) { const p = D.membros[k]; if (!p) continue; ctx.beginPath(); ctx.moveTo(p.a.x, p.a.y); ctx.lineTo(p.b.x, p.b.y); ctx.stroke(); }
+      for (const k in D.membros) { const p = D.membros[k]; if (!p || !p.a) continue; ctx.beginPath(); ctx.moveTo(p.a.x, p.a.y); ctx.lineTo(p.b.x, p.b.y); ctx.stroke(); }
     };
-    if (img) { const im = new Image(); im.onload = () => { ctx.drawImage(im, 0, 0, D.w, D.h); linhas(); }; im.src = img; }
-    else linhas();
-    // a câmera frontal mostra espelhado; a silhueta do resultado também, para bater com o que a pessoa viu
+    // a câmera frontal mostra espelhado; a silhueta também, para bater com o que a pessoa viu
     cv.style.transform = cfg.camera === 'user' ? 'scaleX(-1)' : '';
+    const u = urlImagem(campo);
+    return new Promise(ok => {
+      if (!u) { linhas(); return ok(); }
+      const im = new Image();
+      im.onload = () => { ctx.drawImage(im, 0, 0, D.w, D.h); linhas(); ok(); };
+      im.onerror = () => { linhas(); ok(); };
+      im.src = u;
+    });
   }
 
+  // Visor em tela cheia com zoom
+  let zoom = 1;
+  function abrirVisor(campo, ag, titulo) {
+    if (!ag || !ag.desenho) return;
+    $('#visorTitulo').textContent = titulo; zoom = 1; aplicarZoom();
+    $('#visor').style.display = 'flex';
+    desenharSil($('#visorCanvas'), campo, ag);
+  }
+  function aplicarZoom() { $('#visorCanvas').style.height = (100 * zoom) + '%'; }
+  $('#silFrente').addEventListener('click', () => abrirVisor('imgFrente', atual && atual.frente, 'Frente'));
+  $('#silLado').addEventListener('click', () => abrirVisor('imgLado', atual && atual.lado, 'Lado'));
+  $('#zoomMais').addEventListener('click', () => { zoom = Math.min(4, zoom * 1.5); aplicarZoom(); });
+  $('#zoomMenos').addEventListener('click', () => { zoom = Math.max(1, zoom / 1.5); aplicarZoom(); });
+  $('#visorFechar').addEventListener('click', () => { $('#visor').style.display = 'none'; });
+
   function dadosExportacao() {
-    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm, cfg.calibracao);
+    const r = calcular(atual);
     const circ = {}; for (const k in r.circ) circ[k] = r.circ[k] ? r.circ[k].cm : null;
     return {
       formato: 'anatomotion-medidas', versao: 1, origem: 'AnatoScan ' + APP_VERSION,
-      data: ultimo.data, unidade: 'cm', alturaCm: ultimo.alturaCm,
+      data: atual.data, unidade: 'cm', alturaCm: atual.alturaCm,
       circunferencias: circ, comprimentos: r.comp, perfilTronco: r.perfilTronco, avisos: r.avisos,
       larguras: Object.fromEntries(Object.entries(r.circ).map(([k, c]) => [k, c ? c.largura : null])),
       profundidades: Object.fromEntries(Object.entries(r.circ).map(([k, c]) => [k, c && c.profundidade != null ? c.profundidade : null])),
@@ -680,11 +779,7 @@
   }
   function exportar() {
     const dados = dadosExportacao();
-    const blob = new Blob([JSON.stringify(dados, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-    a.download = 'anatomotion-medidas-' + dados.data.slice(0, 10) + '.json';
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    baixar(new Blob([JSON.stringify(dados, null, 2)], { type: 'application/json' }), 'anatomotion-medidas-' + dados.data.slice(0, 10) + '.json');
     toast('Arquivo gerado.');
   }
   async function copiar() {
@@ -695,46 +790,113 @@
     catch (e) { toast('Não consegui copiar neste navegador.', true); }
   }
 
-  $('#alturaRes').addEventListener('input', () => {
+  $('#alturaRes').addEventListener('input', async () => {
     const v = parseFloat(String($('#alturaRes').value).replace(',', '.'));
     if (!(v >= 100 && v <= 230)) { $('#erroAltura').textContent = 'Altura entre 100 e 230 cm.'; return; }
     $('#erroAltura').textContent = '';
-    ultimo.alturaCm = v; cfg.alturaCm = v;
+    atual.alturaCm = v; cfg.alturaCm = v;
     renderMedidas();
-    const okU = salvarUltimo(), okC = gravarJSON(LS_CFG, cfg);
-    if (!okC) toast('Atenção: não consegui salvar a nova altura.', true);
-    void okU;
+    if (!gravarJSON(LS_CFG, cfg)) toast('Atenção: não consegui salvar a nova altura.', true);
+    try { const c = Object.assign({}, atual); delete c._calc; await Hist.salvar(c); }
+    catch (e) { toast('ERRO: não consegui salvar a nova altura neste escaneamento.', true); }
   });
+
+  // ---------- confirmação ----------
+  function confirmar(texto) {
+    return new Promise(ok => {
+      $('#confirmarTexto').textContent = texto; $('#confirmar').style.display = 'flex';
+      const fim = v => { $('#confirmar').style.display = 'none'; $('#confSim').onclick = $('#confNao').onclick = null; ok(v); };
+      $('#confSim').onclick = () => fim(true); $('#confNao').onclick = () => fim(false);
+    });
+  }
+
+  // ---------- histórico: tela ----------
+  async function mostrarHistorico() {
+    mostrarTela('telaHistorico');
+    const lista = $('#listaHist'); lista.innerHTML = '';
+    let recs = [];
+    try { recs = await Hist.listar(); } catch (e) { lista.innerHTML = '<div class="vazio">Não consegui abrir o histórico neste navegador.</div>'; return; }
+    if (!recs.length) { lista.innerHTML = '<div class="vazio">Nenhum escaneamento ainda.</div>'; return; }
+    for (const rec of recs) {
+      let r = null; try { r = calcular(rec); } catch (e) { }
+      const v = k => (r && r.circ[k] && r.circ[k].cm != null ? fmt(r.circ[k].cm) : '—');
+      const el = document.createElement('div'); el.className = 'hist';
+      const img = document.createElement('img'); img.alt = '';
+      if (rec.imgFrente) { img.src = URL.createObjectURL(rec.imgFrente); img.onload = () => URL.revokeObjectURL(img.src); }
+      if (cfg.camera === 'user') img.style.transform = 'scaleX(-1)';
+      const tx = document.createElement('div');
+      tx.innerHTML = `<div class="t1">${new Date(rec.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}</div>` +
+        `<div class="t2">Peito ${v('peito')} · Abdômen ${v('abdomen')} · Quadril ${v('quadril')}<br>Braço D ${v('braco_dir')} · Coxa D ${v('coxa_dir')} · altura ${fmt(rec.alturaCm)} cm</div>`;
+      el.append(img, tx);
+      el.addEventListener('click', () => { atual = rec; mostrarResultado(); });
+      lista.appendChild(el);
+    }
+  }
+  async function fazerBackup() {
+    let recs;
+    try { recs = await Hist.listar(); } catch (e) { toast('ERRO: não consegui ler o histórico.', true); return; }
+    const saida = [];
+    for (const r of recs) {
+      const c = Object.assign({}, r); delete c._calc;
+      c.imgFrente = await blobParaDataURL(r.imgFrente); c.imgLado = await blobParaDataURL(r.imgLado);
+      saida.push(c);
+    }
+    const d = { formato: 'anatoscan-backup', versao: 1, app: APP_VERSION, data: new Date().toISOString(), calibracao: cfg.calibracao || {}, escaneamentos: saida };
+    baixar(new Blob([JSON.stringify(d)], { type: 'application/json' }), 'anatoscan-backup-' + d.data.slice(0, 10) + '.json');
+    toast('Backup gerado com ' + saida.length + ' escaneamento(s).');
+  }
+  async function restaurar(arquivo) {
+    let d;
+    try { d = JSON.parse(await arquivo.text()); } catch (e) { toast('Arquivo inválido: não é um backup do AnatoScan.', true); return; }
+    if (!d || d.formato !== 'anatoscan-backup' || !Array.isArray(d.escaneamentos)) { toast('Arquivo inválido: não é um backup do AnatoScan.', true); return; }
+    let ok = 0, falha = 0;
+    for (const e of d.escaneamentos) {
+      if (!e || !e.id || !e.frente || !e.data) { falha++; continue; }
+      const rec = Object.assign({}, e, { imgFrente: dataURLparaBlob(e.imgFrente), imgLado: dataURLparaBlob(e.imgLado) });
+      try { await Hist.salvar(rec); ok++; } catch (er) { falha++; }
+    }
+    if (d.calibracao && !Object.keys(cfg.calibracao || {}).length) { cfg.calibracao = d.calibracao; gravarJSON(LS_CFG, cfg); }
+    toast(falha ? `Restaurados ${ok}; ${falha} não puderam ser restaurados.` : `Restaurados ${ok} escaneamento(s).`, !!falha);
+    mostrarHistorico();
+  }
+  async function excluirAtual() {
+    if (!atual) return;
+    if (!(await confirmar('Excluir o escaneamento de ' + new Date(atual.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) + '? As medidas e as imagens dele serão apagadas.'))) return;
+    try { await Hist.excluir(atual.id); atual = null; toast('Escaneamento excluído.'); mostrarHistorico(); }
+    catch (e) { toast('ERRO: não consegui excluir.', true); }
+  }
 
   // ---------- início ----------
   function atualizarInicio() {
     if (cfg.alturaCm) $('#altura').value = cfg.alturaCm;
     document.querySelectorAll('#selCamera button').forEach(b => b.classList.toggle('on', b.dataset.cam === cfg.camera));
-    const u = lerJSON(LS_ULTIMO);
-    $('#btnUltimo').style.display = u && u.frente ? '' : 'none';
   }
   document.querySelectorAll('#selCamera button').forEach(b => b.addEventListener('click', () => {
     cfg.camera = b.dataset.cam; gravarJSON(LS_CFG, cfg); atualizarInicio();
   }));
   $('#btnComecar').addEventListener('click', comecar);
   $('#btnCancelar').addEventListener('click', cancelar);
-  $('#btnGirar').addEventListener('click', () => { girarPara(rot + 90, true); toast('Imagem girada ' + rot + '°'); });
   $('#btnDiag').addEventListener('click', () => Diag.exportar());
   $('#btnVoz').addEventListener('click', () => {
     Voz.ativa = !Voz.ativa; $('#ondaVoz').style.opacity = Voz.ativa ? 1 : 0.15;
     if (!Voz.ativa) try { speechSynthesis.cancel(); } catch (e) { }
   });
-  $('#btnUltimo').addEventListener('click', () => { ultimo = lerJSON(LS_ULTIMO); mostrarResultado(); });
+  $('#btnHistorico').addEventListener('click', mostrarHistorico);
+  $('#btnVerHistorico').addEventListener('click', mostrarHistorico);
+  $('#btnVoltarHist').addEventListener('click', () => { mostrarTela('telaInicio'); atualizarInicio(); });
+  $('#btnBackup').addEventListener('click', fazerBackup);
+  $('#btnRestaurar').addEventListener('click', () => $('#arqRestaurar').click());
+  $('#arqRestaurar').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) restaurar(f); });
+  $('#btnExcluir').addEventListener('click', excluirAtual);
   $('#btnExportar').addEventListener('click', exportar);
   $('#btnCopiar').addEventListener('click', copiar);
   $('#btnNovo').addEventListener('click', () => { mostrarTela('telaInicio'); atualizarInicio(); });
 
   Voz.iniciar();
   atualizarInicio();
+  const pronto = migrarAntigo();
 
   // ---------- atualização automática ----------
-  // Procura versão nova ao abrir e sempre que o app volta para a tela.
-  // Quando a versão nova assume, recarrega sozinho (mas nunca no meio de um escaneamento).
   let recarregarPendente = false;
   function escaneando() { return $('#telaScanner').classList.contains('ativa'); }
   function recarregarSePuder() {
@@ -751,7 +913,7 @@
     const tinhaControle = !!navigator.serviceWorker.controller;
     let jaRecarregou = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!tinhaControle || jaRecarregou) return; // primeira instalação: não precisa recarregar
+      if (!tinhaControle || jaRecarregou) return;
       jaRecarregou = true; recarregarSePuder();
     });
     navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
@@ -762,11 +924,12 @@
 
   // Ganchos para testes automatizados
   window.AnatoScan = {
-    versao: APP_VERSION, processarQuadro,
+    versao: APP_VERSION, processarQuadro, pronto,
     estado: () => (S ? S.estado : null),
     instrucao: () => $('#instrucao').textContent,
     ultimaFala: () => Voz.ultimoTexto,
     exportacao: () => dadosExportacao(),
-    rotacao: () => rot
+    atual: () => atual,
+    historico: () => Hist.listar()
   };
 })();

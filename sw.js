@@ -1,5 +1,5 @@
 /* AnatoScan — service worker. Troque a versão a cada publicação. */
-const VERSAO = 'anatoscan-v1.0.5';
+const VERSAO = 'anatoscan-v1.1.0';
 const CASCA = ['./', 'index.html', 'app.js', 'medidas.js', 'manifest.webmanifest', 'icones/icone.svg', 'icones/icone-192.png', 'icones/icone-512.png'];
 
 self.addEventListener('install', e => {
