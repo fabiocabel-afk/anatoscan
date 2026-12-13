@@ -1,7 +1,7 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas, histórico e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.1.0';
+  const APP_VERSION = '1.1.1';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
@@ -28,7 +28,27 @@
     const t = $('#toast'); t.textContent = msg; t.className = 'vis' + (erro ? ' erro' : '');
     clearTimeout(toast._t); toast._t = setTimeout(() => { t.className = ''; }, erro ? 6000 : 2500);
   }
-  function mostrarTela(id) { document.querySelectorAll('.tela').forEach(t => t.classList.toggle('ativa', t.id === id)); window.scrollTo(0, 0); }
+  // Telas + botão "voltar" do Android: cada tela entra no histórico do navegador,
+  // então voltar navega dentro do app em vez de fechá-lo.
+  const LS_TELA = 'anatoscan.tela';
+  function mostrarTela(id, modo) {
+    document.querySelectorAll('.tela').forEach(t => t.classList.toggle('ativa', t.id === id));
+    window.scrollTo(0, 0);
+    const st = { tela: id };
+    try {
+      if (modo === 'trocar') history.replaceState(st, '');
+      else if (modo !== 'voltando' && !(history.state && history.state.tela === id && !history.state.visor)) history.pushState(st, '');
+    } catch (e) { }
+    lembrarTela(id);
+    const banner = $('#atualizacao');
+    if (banner) banner.style.display = (versaoNova && id !== 'telaScanner') ? 'flex' : 'none';
+  }
+  function lembrarTela(id) {
+    try {
+      const v = { tela: id === 'telaScanner' ? 'telaInicio' : id, id: (id === 'telaResultado' && atual) ? atual.id : null, t: Date.now() };
+      localStorage.setItem(LS_TELA, JSON.stringify(v));
+    } catch (e) { }
+  }
 
   // ---------- histórico (IndexedDB: banco do navegador, só neste aparelho) ----------
   const Hist = {
@@ -595,8 +615,8 @@
   function cancelar() {
     pararCamera(); S = null;
     $('.giro').style.display = '';
-    mostrarTela('telaInicio'); atualizarInicio();
-    if (window.__recarregarSePendente) window.__recarregarSePendente();
+    if (history.state && history.state.tela === 'telaScanner') { history.back(); return; }
+    mostrarTela('telaInicio', 'trocar'); atualizarInicio();
   }
 
   // ---------- resultado ----------
@@ -604,13 +624,12 @@
   const urls = {};       // URLs das imagens abertas
   async function concluir() {
     pararCamera();
-    setTimeout(() => { if (window.__recarregarSePendente) window.__recarregarSePendente(); }, 3000);
     const rec = { id: novoId(), data: new Date().toISOString(), alturaCm: cfg.alturaCm, versao: APP_VERSION,
       frente: S.frente, lado: S.lado, bracos: S.bracos, imgFrente: await silhuetaBlob(S.imgFrente), imgLado: await silhuetaBlob(S.imgLado) };
     atual = rec;
     try { await Hist.salvar(rec); }
     catch (e) { toast('ERRO: não consegui salvar este escaneamento no aparelho. Exporte as medidas agora para não perder.', true); }
-    setTimeout(() => mostrarResultado(), MODO_TESTE ? 0 : 1200);
+    setTimeout(() => mostrarResultado('trocar'), MODO_TESTE ? 0 : 1200);
   }
 
   const ROTULOS = [
@@ -633,9 +652,9 @@
   const fmt = v => (v == null ? '—' : String(v).replace('.', ','));
   const calcular = rec => M.calcular(rec.frente, rec.lado, rec.alturaCm, cfg.calibracao, { bracos: rec.bracos || {} });
 
-  function mostrarResultado() {
+  function mostrarResultado(modo) {
     if (!atual || !atual.frente) return;
-    mostrarTela('telaResultado');
+    mostrarTela('telaResultado', modo);
     $('#alturaRes').value = atual.alturaCm;
     $('#dataResultado').textContent = new Date(atual.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
     renderMedidas();
@@ -651,7 +670,7 @@
     else { const d = document.createElement('div'); d.className = 'ok-msg'; d.textContent = 'Escaneamento sem problemas detectados.'; av.appendChild(d); }
 
     const lc = $('#listaCirc');
-    const fitas = {}; lc.querySelectorAll('input[data-k]').forEach(i => { fitas[i.dataset.k] = i.value; });
+    const fitas = Object.assign({}, atual.fitas || {}); lc.querySelectorAll('input[data-k]').forEach(i => { if (i.value !== '') fitas[i.dataset.k] = i.value; });
     lc.innerHTML = '';
     for (const [k, nome, prec] of ROTULOS) {
       const c = r.circ[k];
@@ -677,6 +696,7 @@
         sp.textContent = (d > 0 ? '+' : '') + fmt(Math.round(d * 10) / 10) + ' cm (' + fmt(Math.round(pct * 10) / 10) + '%)';
       };
       inp.addEventListener('input', atualizar); atualizar();
+      inp.addEventListener('input', () => guardarFita(k, inp.value));
       const btnCal = el.querySelector('[data-cal]');
       const mostrarCal = () => { const v = parseFloat(String(inp.value).replace(',', '.')); btnCal.style.display = (v > 0 && c && c.cm != null && Math.abs(c.cm - v) >= 0.2) ? '' : 'none'; };
       inp.addEventListener('input', mostrarCal); mostrarCal();
@@ -690,6 +710,20 @@
       el.innerHTML = `<div class="l1"><div class="nome">${nome}</div><div class="val">${fmt(r.comp[k])} <small>cm</small></div></div>`;
       lp.appendChild(el);
     }
+  }
+
+  // Valores da fita ficam salvos junto com o escaneamento (não se perdem ao fechar o app).
+  let fitaTimer = null;
+  function guardarFita(k, v) {
+    if (!atual) return;
+    atual.fitas = Object.assign({}, atual.fitas || {});
+    if (v === '' || v == null) delete atual.fitas[k]; else atual.fitas[k] = v;
+    clearTimeout(fitaTimer);
+    const rec = atual;
+    fitaTimer = setTimeout(async () => {
+      try { const c = Object.assign({}, rec); delete c._calc; await Hist.salvar(c); }
+      catch (e) { toast('ERRO: não consegui salvar o valor da fita neste aparelho.', true); }
+    }, 500);
   }
 
   // Calibração pessoal: fator = fita ÷ valor bruto do scanner, por tipo de medida (vale para os dois lados).
@@ -756,6 +790,7 @@
     if (!ag || !ag.desenho) return;
     $('#visorTitulo').textContent = titulo; zoom = 1; aplicarZoom();
     $('#visor').style.display = 'flex';
+    try { history.pushState({ tela: 'telaResultado', visor: true }, ''); } catch (e) { }
     desenharSil($('#visorCanvas'), campo, ag);
   }
   function aplicarZoom() { $('#visorCanvas').style.height = (100 * zoom) + '%'; }
@@ -763,7 +798,25 @@
   $('#silLado').addEventListener('click', () => abrirVisor('imgLado', atual && atual.lado, 'Lado'));
   $('#zoomMais').addEventListener('click', () => { zoom = Math.min(4, zoom * 1.5); aplicarZoom(); });
   $('#zoomMenos').addEventListener('click', () => { zoom = Math.max(1, zoom / 1.5); aplicarZoom(); });
-  $('#visorFechar').addEventListener('click', () => { $('#visor').style.display = 'none'; });
+  function fecharVisor() {
+    if ($('#visor').style.display === 'none') return;
+    if (history.state && history.state.visor) history.back(); // o "voltar" fecha o visor
+    else $('#visor').style.display = 'none';
+  }
+  $('#visorFechar').addEventListener('click', fecharVisor);
+  $('#visorFechar2').addEventListener('click', fecharVisor);
+  window.addEventListener('popstate', e => {
+    const st = e.state || { tela: 'telaInicio' };
+    if ($('#visor').style.display !== 'none' && !st.visor) { $('#visor').style.display = 'none'; return; }
+    if (st.visor) return;
+    if ($('#confirmar').style.display !== 'none') $('#confirmar').style.display = 'none';
+    if (escaneando() && st.tela !== 'telaScanner') { pararCamera(); S = null; $('.giro').style.display = ''; }
+    if (st.tela === 'telaResultado' && !atual) { mostrarTela('telaInicio', 'trocar'); atualizarInicio(); return; }
+    if (st.tela === 'telaScanner') { mostrarTela('telaInicio', 'trocar'); atualizarInicio(); return; }
+    if (st.tela === 'telaHistorico') { mostrarHistorico('voltando'); return; }
+    if (st.tela === 'telaResultado') { mostrarResultado('voltando'); return; }
+    mostrarTela('telaInicio', 'voltando'); atualizarInicio();
+  });
 
   function dadosExportacao() {
     const r = calcular(atual);
@@ -811,8 +864,8 @@
   }
 
   // ---------- histórico: tela ----------
-  async function mostrarHistorico() {
-    mostrarTela('telaHistorico');
+  async function mostrarHistorico(modo) {
+    mostrarTela('telaHistorico', modo === 'voltando' || modo === 'trocar' ? modo : undefined);
     const lista = $('#listaHist'); lista.innerHTML = '';
     let recs = [];
     try { recs = await Hist.listar(); } catch (e) { lista.innerHTML = '<div class="vazio">Não consegui abrir o histórico neste navegador.</div>'; return; }
@@ -857,12 +910,12 @@
     }
     if (d.calibracao && !Object.keys(cfg.calibracao || {}).length) { cfg.calibracao = d.calibracao; gravarJSON(LS_CFG, cfg); }
     toast(falha ? `Restaurados ${ok}; ${falha} não puderam ser restaurados.` : `Restaurados ${ok} escaneamento(s).`, !!falha);
-    mostrarHistorico();
+    mostrarHistorico('trocar');
   }
   async function excluirAtual() {
     if (!atual) return;
     if (!(await confirmar('Excluir o escaneamento de ' + new Date(atual.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) + '? As medidas e as imagens dele serão apagadas.'))) return;
-    try { await Hist.excluir(atual.id); atual = null; toast('Escaneamento excluído.'); mostrarHistorico(); }
+    try { await Hist.excluir(atual.id); atual = null; toast('Escaneamento excluído.'); mostrarHistorico('trocar'); }
     catch (e) { toast('ERRO: não consegui excluir.', true); }
   }
 
@@ -883,7 +936,7 @@
   });
   $('#btnHistorico').addEventListener('click', mostrarHistorico);
   $('#btnVerHistorico').addEventListener('click', mostrarHistorico);
-  $('#btnVoltarHist').addEventListener('click', () => { mostrarTela('telaInicio'); atualizarInicio(); });
+  $('#btnVoltarHist').addEventListener('click', () => history.back());
   $('#btnBackup').addEventListener('click', fazerBackup);
   $('#btnRestaurar').addEventListener('click', () => $('#arqRestaurar').click());
   $('#arqRestaurar').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) restaurar(f); });
@@ -896,35 +949,54 @@
   atualizarInicio();
   const pronto = migrarAntigo();
 
-  // ---------- atualização automática ----------
-  let recarregarPendente = false;
+  // ---------- atualização: só quando o usuário tocar em "Atualizar agora" ----------
+  let versaoNova = null, querAtualizar = false;
   function escaneando() { return $('#telaScanner').classList.contains('ativa'); }
-  function recarregarSePuder() {
-    if (escaneando()) { recarregarPendente = true; return; }
-    try { sessionStorage.setItem('anatoscan.atualizado', APP_VERSION); } catch (e) { }
-    location.reload();
+  function avisarVersaoNova(sw) {
+    versaoNova = sw;
+    $('#atualizacao').style.display = escaneando() ? 'none' : 'flex';
   }
-  window.__recarregarSePendente = () => { if (recarregarPendente) { recarregarPendente = false; recarregarSePuder(); } };
+  $('#btnAtualizar').addEventListener('click', () => {
+    if (!versaoNova || escaneando()) return;
+    querAtualizar = true;
+    try { sessionStorage.setItem('anatoscan.atualizado', APP_VERSION); } catch (e) { }
+    $('#btnAtualizar').textContent = 'Atualizando…';
+    versaoNova.postMessage({ tipo: 'atualizar' });
+  });
   try {
     const antes = sessionStorage.getItem('anatoscan.atualizado');
     if (antes) { sessionStorage.removeItem('anatoscan.atualizado'); if (antes !== APP_VERSION) setTimeout(() => toast('App atualizado para a versão ' + APP_VERSION), 400); }
   } catch (e) { }
   if ('serviceWorker' in navigator && !MODO_TESTE && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    const tinhaControle = !!navigator.serviceWorker.controller;
-    let jaRecarregou = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!tinhaControle || jaRecarregou) return;
-      jaRecarregou = true; recarregarSePuder();
-    });
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (querAtualizar) location.reload(); });
     navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+      const verificar = () => { if (reg.waiting && navigator.serviceWorker.controller) avisarVersaoNova(reg.waiting); };
+      reg.addEventListener('updatefound', () => {
+        const n = reg.installing;
+        if (n) n.addEventListener('statechange', () => { if (n.state === 'installed') verificar(); });
+      });
+      verificar();
       reg.update().catch(() => { });
       document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => { }); });
     }).catch(() => { });
   }
 
+  // Reabre onde a pessoa estava (resultado ou histórico), se foi há menos de 12 horas.
+  async function restaurarTela() {
+    try { history.replaceState({ tela: 'telaInicio' }, ''); } catch (e) { }
+    await pronto;
+    let v = null; try { v = JSON.parse(localStorage.getItem(LS_TELA)); } catch (e) { }
+    if (!v || Date.now() - v.t > 12 * 3600 * 1000) return;
+    try {
+      if (v.tela === 'telaResultado' && v.id) { const rec = await Hist.ler(v.id); if (rec) { atual = rec; mostrarResultado(); } }
+      else if (v.tela === 'telaHistorico') mostrarHistorico();
+    } catch (e) { }
+  }
+  const restaurado = restaurarTela();
+
   // Ganchos para testes automatizados
   window.AnatoScan = {
-    versao: APP_VERSION, processarQuadro, pronto,
+    versao: APP_VERSION, processarQuadro, pronto, restaurado,
     estado: () => (S ? S.estado : null),
     instrucao: () => $('#instrucao').textContent,
     ultimaFala: () => Voz.ultimoTexto,
