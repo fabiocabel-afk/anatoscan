@@ -1,7 +1,7 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.1';
+  const APP_VERSION = '1.0.2';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
@@ -418,12 +418,14 @@
     pararCamera(); S = null;
     $('.giro').style.display = '';
     mostrarTela('telaInicio'); atualizarInicio();
+    if (window.__recarregarSePendente) window.__recarregarSePendente();
   }
 
   // ---------- resultado ----------
   let ultimo = null;
   function concluir() {
     pararCamera();
+    setTimeout(() => { if (window.__recarregarSePendente) window.__recarregarSePendente(); }, 3000);
     ultimo = { data: new Date().toISOString(), alturaCm: cfg.alturaCm, frente: S.frente, lado: S.lado, imgFrente: S.imgFrente, imgLado: S.imgLado, versao: APP_VERSION };
     salvarUltimo();
     setTimeout(() => mostrarResultado(), MODO_TESTE ? 0 : 1200);
@@ -587,8 +589,32 @@
   Voz.iniciar();
   atualizarInicio();
 
+  // ---------- atualização automática ----------
+  // Procura versão nova ao abrir e sempre que o app volta para a tela.
+  // Quando a versão nova assume, recarrega sozinho (mas nunca no meio de um escaneamento).
+  let recarregarPendente = false;
+  function escaneando() { return $('#telaScanner').classList.contains('ativa'); }
+  function recarregarSePuder() {
+    if (escaneando()) { recarregarPendente = true; return; }
+    try { sessionStorage.setItem('anatoscan.atualizado', APP_VERSION); } catch (e) { }
+    location.reload();
+  }
+  window.__recarregarSePendente = () => { if (recarregarPendente) { recarregarPendente = false; recarregarSePuder(); } };
+  try {
+    const antes = sessionStorage.getItem('anatoscan.atualizado');
+    if (antes) { sessionStorage.removeItem('anatoscan.atualizado'); if (antes !== APP_VERSION) setTimeout(() => toast('App atualizado para a versão ' + APP_VERSION), 400); }
+  } catch (e) { }
   if ('serviceWorker' in navigator && !MODO_TESTE && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    navigator.serviceWorker.register('sw.js').catch(() => { });
+    const tinhaControle = !!navigator.serviceWorker.controller;
+    let jaRecarregou = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!tinhaControle || jaRecarregou) return; // primeira instalação: não precisa recarregar
+      jaRecarregou = true; recarregarSePuder();
+    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+      reg.update().catch(() => { });
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => { }); });
+    }).catch(() => { });
   }
 
   // Ganchos para testes automatizados
