@@ -106,7 +106,9 @@
     const posDentro = r.nx * (cxCorpo - r.p.x) > 0;
     const dentro = posDentro ? r.pos : r.neg, fora = posDentro ? r.neg : r.pos;
     r.fora = fora;
-    if (dentro > fora * 1.6 + 1.5) {
+    // Só conta como encostado se a linha atravessou o tronco até perto do meio do corpo.
+    const ateMeio = Math.abs(cxCorpo - r.p.x) / Math.max(Math.abs(r.nx), 0.2);
+    if (dentro > ateMeio * 0.9) {
       r.encostado = true; r.w = 2 * fora;
       r.a = { x: r.p.x + r.nx * fora, y: r.p.y + r.ny * fora };
       r.b = { x: r.p.x - r.nx * fora, y: r.p.y - r.ny * fora };
@@ -115,14 +117,18 @@
   }
 
   function faixa(t0, t1, modo, medir) {
-    let melhor = null;
+    let melhor = null; const todos = [];
     for (let t = t0; t <= t1 + 1e-9; t += 0.025) {
       const r = medir(t);
       if (!r) continue;
+      todos.push(r);
       if (!melhor || (modo === 'max' ? r.w > melhor.w : r.w < melhor.w)) melhor = r;
     }
+    if (modo === 'mediana' && todos.length) { todos.sort((a, b) => a.w - b.w); return todos[todos.length >> 1]; }
     return melhor;
   }
+  // Partes finas (punho, tornozelo) conferidas contra a parte grossa vizinha.
+  const proporcional = (fino, grosso, a, b) => (fino && grosso && fino.w >= grosso.w * a && fino.w <= grosso.w * b) ? fino : null;
 
   // Topo da cabeça e base dos pés na silhueta.
   function limitesVerticais(m, P, T) {
@@ -178,13 +184,13 @@
         const SH = P['SH' + s], EL = P['EL' + s], WR = P['WR' + s], HI = P['HIP' + s], KN = P['KN' + s], AN = P['AN' + s];
         const br = membroLivre(m, SH, EL, 0.5, sh.x);
         const ab = faixa(0.1, 0.4, 'max', t => membroLivre(m, EL, WR, t, sh.x));
-        const pu = faixa(0.8, 0.95, 'min', t => membroLivre(m, EL, WR, t, sh.x));
+        const pu = proporcional(faixa(0.85, 0.95, 'mediana', t => membroLivre(m, EL, WR, t, sh.x)), ab, 0.45, 0.85);
         // Pernas: cada uma só até a linha do meio do corpo (coxas encostadas não somam).
         const sg = Math.sign(HI.x - hp.x) || (lado === 'esq' ? 1 : -1);
         const meioCorpo = (x) => (x - hp.x) * sg < 0;
-        const cx = perpendicular(m, HI, KN, 0.35, meioCorpo);
+        const cx = perpendicular(m, HI, KN, 0.5, meioCorpo); // meio entre virilha e joelho
         const pa = faixa(0.15, 0.5, 'max', t => perpendicular(m, KN, AN, t, meioCorpo));
-        const to = faixa(0.8, 0.95, 'min', t => perpendicular(m, KN, AN, t, meioCorpo));
+        const to = proporcional(faixa(0.85, 0.95, 'mediana', t => perpendicular(m, KN, AN, t, meioCorpo)), pa, 0.45, 0.85);
         esc['braco_' + lado] = n(br); esc['antebraco_' + lado] = n(ab); esc['punho_' + lado] = n(pu);
         esc['coxa_' + lado] = n(cx); esc['panturrilha_' + lado] = n(pa); esc['tornozelo_' + lado] = n(to);
         membros['braco_' + lado] = br; membros['antebraco_' + lado] = ab; membros['punho_' + lado] = pu;
@@ -207,9 +213,9 @@
       const vis = s => P['HIP' + s].v + P['KN' + s].v + P['AN' + s].v;
       const s = vis('_L') >= vis('_R') ? '_L' : '_R';
       const HI = P['HIP' + s], KN = P['KN' + s], AN = P['AN' + s];
-      const cx = perpendicular(m, HI, KN, 0.35);
+      const cx = perpendicular(m, HI, KN, 0.5);
       const pa = faixa(0.15, 0.5, 'max', t => perpendicular(m, KN, AN, t));
-      const to = faixa(0.8, 0.95, 'min', t => perpendicular(m, KN, AN, t));
+      const to = proporcional(faixa(0.85, 0.95, 'mediana', t => perpendicular(m, KN, AN, t)), pa, 0.45, 0.95);
       esc.coxa = n(cx); esc.panturrilha = n(pa); esc.tornozelo = n(to);
       membros.coxa = cx; membros.panturrilha = pa; membros.tornozelo = to;
     }
@@ -249,7 +255,7 @@
     // Pescoço: só a parte de baixo do trecho boca→ombro (evita queixo e mandíbula).
     const boca = meio(P.MOUTH_L, P.MOUTH_R);
     const gap = yS - boca.y;
-    const pescoco = [(boca.y + 0.55 * gap - yS) / T, (yS - 0.15 * gap - yS) / T];
+    const pescoco = [(boca.y + 0.25 * gap - yS) / T, (yS - 0.15 * gap - yS) / T];
     let pMin = null, pIdx = null;
     for (let i = idxDe(pescoco[0]); i <= idxDe(pescoco[1]); i++) {
       if (i >= 0 && i < NG && perfil[i] != null && (pMin == null || perfil[i] < pMin)) { pMin = perfil[i]; pIdx = i; }
@@ -353,9 +359,23 @@
       }
     }
 
-    // Calibração pessoal (fator por tipo de medida, vale para os dois lados)
+    // Faixa possível para um corpo humano (circunferência ÷ altura). Fora disso: "não confiável".
+    const FAIXA = { pescoco: [0.17, 0.31], peito: [0.42, 0.90], cintura: [0.33, 0.90], abdomen: [0.33, 0.90], quadril: [0.42, 0.90],
+      braco: [0.12, 0.31], antebraco: [0.11, 0.24], punho: [0.08, 0.145], coxa: [0.20, 0.50], panturrilha: [0.16, 0.31], tornozelo: [0.10, 0.21] };
     for (const kk in circ) {
       const c = circ[kk]; if (!c) continue;
+      const fx = FAIXA[kk.replace(/_(dir|esq)$/, '')];
+      if (fx && (c.cm / alturaCm < fx[0] || c.cm / alturaCm > fx[1])) { c.naoConfiavel = true; c.cmLido = c.cm; c.cm = null; }
+    }
+    // Lados muito diferentes (> 12%): marca para conferir.
+    for (const b of ['braco', 'antebraco', 'punho', 'coxa', 'panturrilha', 'tornozelo']) {
+      const d = circ[b + '_dir'], e = circ[b + '_esq'];
+      if (d && e && d.cm && e.cm && Math.abs(d.cm - e.cm) / Math.min(d.cm, e.cm) > 0.12) { d.ladosDiferentes = e.ladosDiferentes = true; }
+    }
+
+    // Calibração pessoal (fator por tipo de medida, vale para os dois lados)
+    for (const kk in circ) {
+      const c = circ[kk]; if (!c || c.cm == null) continue;
       const f = calib[kk.replace(/_(dir|esq)$/, '')];
       c.cmBruto = c.cm;
       if (f) { c.cm = r1(c.cm * f); c.fator = f; }

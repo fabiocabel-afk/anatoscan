@@ -1,7 +1,7 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.4';
+  const APP_VERSION = '1.0.5';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
@@ -590,9 +590,11 @@
       const c = r.circ[k];
       const el = document.createElement('div'); el.className = 'med';
       const chip = (prec === 'baixa' ? '<span class="chip baixa">precisão baixa</span>' : prec === 'media' ? '<span class="chip media">só de frente</span>' : '') +
-        (c && c.fator ? '<span class="chip calib">calibrado</span>' : '');
+        (c && c.fator ? '<span class="chip calib">calibrado</span>' : '') +
+        (c && c.naoConfiavel ? '<span class="chip ruim">não confiável</span>' : '') +
+        (c && c.ladosDiferentes ? '<span class="chip baixa">conferir lados</span>' : '');
       el.innerHTML = `<div class="l1"><div class="nome">${nome}${chip}</div><div class="val">${fmt(c && c.cm)} <small>cm</small></div></div>` +
-        `<div class="info">${c ? (c.profundidade != null ? `largura ${fmt(c.largura)} × profundidade ${fmt(c.profundidade)} cm` : `largura ${fmt(c.largura)} cm, considerando seção redonda`) : 'não foi possível medir'}</div>` +
+        `<div class="info">${c && c.naoConfiavel ? `a leitura deu ${fmt(c.cmLido)} cm, fora do possível para o corpo — refaça o escaneamento` : c ? (c.profundidade != null ? `largura ${fmt(c.largura)} × profundidade ${fmt(c.profundidade)} cm` : `largura ${fmt(c.largura)} cm, considerando seção redonda`) : 'não foi possível medir'}</div>` +
         `<div class="fita">Fita métrica: <input type="number" inputmode="decimal" step="0.1" data-k="${k}" placeholder="cm"> <span class="dif" data-d="${k}"></span></div>` +
         `<div class="acoesCal"><button class="cal" data-cal="${k}" style="display:none">Calibrar com a fita</button>` +
         (c && c.fator ? `<button class="cal rem" data-rem="${k}">Remover calibração</button>` : '') + `</div>`;
@@ -600,13 +602,13 @@
       const inp = el.querySelector('input'); inp.value = fitas[k] || '';
       const atualizar = () => {
         const v = parseFloat(String(inp.value).replace(',', '.')), sp = el.querySelector('.dif');
-        if (!(v > 0) || !c) { sp.textContent = ''; return; }
+        if (!(v > 0) || !c || c.cm == null) { sp.textContent = ''; return; }
         const d = c.cm - v, pct = Math.abs(d) / v * 100;
         sp.className = 'dif ' + (pct <= 3 ? 'bom' : pct <= 7 ? 'medio' : 'ruim');
         sp.textContent = (d > 0 ? '+' : '') + fmt(Math.round(d * 10) / 10) + ' cm (' + fmt(Math.round(pct * 10) / 10) + '%)';
       };
       const btnCal = el.querySelector('[data-cal]');
-      const mostrarCal = () => { const v = parseFloat(String(inp.value).replace(',', '.')); btnCal.style.display = (v > 0 && c && Math.abs(c.cm - v) >= 0.2) ? '' : 'none'; };
+      const mostrarCal = () => { const v = parseFloat(String(inp.value).replace(',', '.')); btnCal.style.display = (v > 0 && c && c.cm != null && Math.abs(c.cm - v) >= 0.2) ? '' : 'none'; };
       inp.addEventListener('input', mostrarCal); mostrarCal();
       btnCal.addEventListener('click', () => calibrar(k, c, parseFloat(String(inp.value).replace(',', '.'))));
       const btnRem = el.querySelector('[data-rem]');

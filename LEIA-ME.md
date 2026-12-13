@@ -1,4 +1,4 @@
-# AnatoScan v1.0.4 (protótipo)
+# AnatoScan v1.0.5 (protótipo)
 
 Ferramenta separada do AnatoMotion: escaneia o corpo pela câmera (frente + lado), com orientação por voz, e gera as medidas.
 
