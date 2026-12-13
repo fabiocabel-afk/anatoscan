@@ -1,7 +1,7 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.2';
+  const APP_VERSION = '1.0.3';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
@@ -63,16 +63,16 @@
     } catch (e) { }
   }
 
-  // Instrução com "anti-tremedeira": só troca se a nova se mantiver por 0,6 s.
+  // Instrução com "anti-tremedeira": só troca se a nova se mantiver por 0,9 s; repete a cada 12 s.
   const Instr = {
     chave: null, cand: null, candT: 0, falaT: 0,
     definir(chave, msg, t, imediato) {
       if (chave === this.chave) {
-        if (t - this.falaT > 8000) { Voz.falar(msg); this.falaT = t; }
+        if (t - this.falaT > 12000) { Voz.falar(msg); this.falaT = t; }
         return;
       }
       if (chave !== this.cand) { this.cand = chave; this.candT = t; }
-      if (imediato || t - this.candT >= 600) {
+      if (imediato || t - this.candT >= 900) {
         this.chave = chave; this.cand = chave;
         $('#instrucao').textContent = msg; Voz.falar(msg); this.falaT = t;
       }
@@ -85,7 +85,7 @@
   const NOMES = ['Enquadrar', 'Posição', 'Frente', 'Girar', 'Lado', 'Pronto'];
   let S = null;
   function novoEstado() {
-    return { estado: 'enquadrar', capt: [], paradoDesde: null, anterior: null, frente: null, lado: null, razaoFrente: null, imgFrente: null, imgLado: null };
+    return { estado: 'enquadrar', enqOk: false, falhas: 0, capt: [], paradoDesde: null, anterior: null, frente: null, lado: null, razaoFrente: null, imgFrente: null, imgLado: null };
   }
   function irPara(estado) {
     S.estado = estado; S.capt = []; S.paradoDesde = null;
@@ -109,23 +109,28 @@
     return soma / PONTOS_MOV.length / t;
   }
 
-  function enquadramento(m, P, lm, vista) {
+  // Enquadramento pelos pontos do corpo (nariz, ombros, pés), com folga depois de enquadrado
+  // para não ficar alternando entre "aproxime" e "afaste".
+  function enquadramento(m, P, lm) {
     const vis = i => (lm[i].visibility == null ? 1 : lm[i].visibility) >= 0.5;
     const par = (a, b) => vis(a) || vis(b);
     if (!vis(0) && !par(11, 12)) return { ok: false, chave: 'cabeca', msg: 'Não estou vendo sua cabeça e seus ombros. Afaste-se um pouco.' };
-    if (!par(27, 28) || !par(29, 30)) return { ok: false, chave: 'pes', msg: 'Afaste-se um pouco: preciso ver os seus pés.' };
     if (!par(23, 24) || !par(11, 12)) return { ok: false, chave: 'corpo', msg: 'Fique com o corpo inteiro na frente da câmera.' };
-    const T = Math.abs((P.HIP_L.y + P.HIP_R.y) / 2 - (P.SH_L.y + P.SH_R.y) / 2);
-    const lv = M.limitesVerticais(m, P, Math.max(T, 10));
-    if (!lv) return { ok: false, chave: 'silhueta', msg: 'Não consegui separar você do fundo. Procure um fundo mais liso e com mais luz.' };
-    if (lv.topo <= 2) return { ok: false, chave: 'topo', msg: 'Sua cabeça está cortada. Afaste-se um pouco.' };
-    if (lv.base >= m.h - 3) return { ok: false, chave: 'base', msg: 'Seus pés estão cortados. Afaste-se um pouco.' };
-    const alt = lv.base - lv.topo;
-    if (alt < m.h * 0.55) return { ok: false, chave: 'perto', msg: 'Aproxime-se um pouco da câmera.' };
+    if (!par(27, 28) || (!par(29, 30) && !par(31, 32))) return { ok: false, chave: 'pes', msg: 'Afaste-se um pouco: preciso ver os seus pés.' };
+    const sh = M.meio(P.SH_L, P.SH_R), hp = M.meio(P.HIP_L, P.HIP_R);
+    const T = Math.abs(hp.y - sh.y);
+    const pescoco = Math.max(sh.y - P.NOSE.y, T * 0.2);
+    const topo = P.NOSE.y - 0.75 * pescoco; // topo da cabeça estimado
+    const pes = [P.HEEL_L, P.HEEL_R, P.FT_L, P.FT_R].filter(p => p.v >= 0.5).map(p => p.y);
+    const base = (pes.length ? Math.max.apply(null, pes) : Math.max(P.AN_L.y, P.AN_R.y) + 0.03 * m.h) + 0.01 * m.h;
+    const folga = !!(S && S.enqOk);
+    if (topo < (folga ? -0.03 : 0.005) * m.h) return { ok: false, chave: 'topo', msg: 'Sua cabeça está cortada. Afaste-se um pouco.' };
+    if (base > (folga ? 1.03 : 0.995) * m.h) return { ok: false, chave: 'base', msg: 'Seus pés estão cortados. Afaste-se um pouco.' };
+    if (base - topo < (folga ? 0.40 : 0.48) * m.h) return { ok: false, chave: 'perto', msg: 'Aproxime-se um pouco da câmera.' };
     const cx = (P.HIP_L.x + P.HIP_R.x) / 2 / m.w;
     // imagem "crua": o lado esquerdo da imagem é o lado direito da pessoa
-    if (cx < 0.3) return { ok: false, chave: 'esq', msg: 'Dê um passo para a sua esquerda.' };
-    if (cx > 0.7) return { ok: false, chave: 'dir', msg: 'Dê um passo para a sua direita.' };
+    if (cx < (folga ? 0.2 : 0.3)) return { ok: false, chave: 'esq', msg: 'Dê um passo para a sua esquerda.' };
+    if (cx > (folga ? 0.8 : 0.7)) return { ok: false, chave: 'dir', msg: 'Dê um passo para a sua direita.' };
     return { ok: true, T };
   }
 
@@ -145,6 +150,7 @@
      t = tempo em ms (performance.now). Exposto para os testes. */
   function processarQuadro(lm, mask, W, H, t) {
     if (!S || S.estado === 'pronto') return;
+    Diag.registrar(lm, mask, W, H, t);
     if (!lm || !mask) {
       S.anterior = null; S.paradoDesde = null; S.capt = [];
       if (S.estado === 'frente') irPara('posicao');
@@ -157,6 +163,7 @@
     const P = M.pontos(lm, W, H);
     desenharOverlay(lm, mask, W, H);
     const enq = enquadramento(m, P, lm);
+    S.enqOk = enq.ok;
     const mov = movimento(lm);
 
     switch (S.estado) {
@@ -225,7 +232,8 @@
     if (S.paradoDesde == null) S.paradoDesde = t;
     if (t - S.paradoDesde < 500) return false;
     const a = M.analisar(m, lm, vista);
-    if (a.ok) S.capt.push(a);
+    if (a.ok) { S.capt.push(a); S.falhas = 0; }
+    else if (++S.falhas >= 8) Instr.definir('fundo', 'Não estou conseguindo separar seu corpo do fundo. Tente um fundo mais liso, com mais luz, e roupa de cor diferente da parede.', t);
     progresso(S.capt.length / N_CAPTURAS);
     return S.capt.length >= N_CAPTURAS;
   }
@@ -262,8 +270,54 @@
     return c2.toDataURL('image/png');
   }
 
+  // ---------- diagnóstico (só pontos e silhueta, nunca a foto) ----------
+  const Diag = {
+    quadros: [], ultimo: -1e9,
+    registrar(lm, mask, W, H, t) {
+      if (t - this.ultimo < 500) return;
+      this.ultimo = t;
+      let png = null;
+      try {
+        if (mask) {
+          const c = document.createElement('canvas'); c.width = W; c.height = H;
+          const x = c.getContext('2d'), img = x.createImageData(W, H);
+          for (let i = 0, j = 0; i < mask.length; i++, j += 4) { img.data[j] = img.data[j + 1] = img.data[j + 2] = mask[i]; img.data[j + 3] = 255; }
+          x.putImageData(img, 0, 0);
+          const c2 = document.createElement('canvas'); c2.width = Math.round(W / 2); c2.height = Math.round(H / 2);
+          c2.getContext('2d').drawImage(c, 0, 0, c2.width, c2.height); png = c2.toDataURL('image/png');
+        }
+      } catch (e) { }
+      this.quadros.push({
+        t: Math.round(t), estado: S && S.estado, instrucao: Instr.chave, W, H, rot,
+        pontos: lm ? lm.map(p => [+p.x.toFixed(4), +p.y.toFixed(4), +(p.visibility == null ? 1 : p.visibility).toFixed(2)]) : null,
+        mascara: png
+      });
+      if (this.quadros.length > 12) this.quadros.shift();
+    },
+    exportar() {
+      const v = $('#video'); let conf = null;
+      try { conf = stream && stream.getVideoTracks()[0].getSettings(); } catch (e) { }
+      const d = {
+        tipo: 'anatoscan-diagnostico', versao: APP_VERSION, data: new Date().toISOString(), navegador: navigator.userAgent,
+        tela: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, orientacao: screen.orientation && screen.orientation.type, angulo: screen.orientation && screen.orientation.angle },
+        camera: { tentativas: tentativasCamera, video: { w: v.videoWidth, h: v.videoHeight }, configuracao: conf, rot, rotManual, quadro: quadro ? [quadro.width, quadro.height] : null },
+        quadros: this.quadros
+      };
+      const blob = new Blob([JSON.stringify(d)], { type: 'application/json' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+      a.download = 'anatoscan-diagnostico-' + d.data.slice(0, 19).replace(/[:T]/g, '-') + '.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      toast('Diagnóstico salvo. Me envie esse arquivo.');
+    }
+  };
+
   // ---------- câmera + MediaPipe ----------
   let stream = null, pose = null, rodando = false, procCanvas = null, procCtx = null, canalAlfa = null, W = 0, H = 0;
+  // quadro = imagem da câmera já girada (é o que aparece na tela e vai para o detector)
+  let quadro = null, qCtx = null, rot = 0, rotManual = false, deitadoCont = 0, semPessoaDesde = null;
+  const tentativasCamera = [];
+  const QUADRO_MAX = 1280;
 
   function carregarScript(src) {
     return new Promise((ok, falha) => {
@@ -283,13 +337,13 @@
   ];
   const telaEmPe = () => window.innerHeight >= window.innerWidth;
   function pararStream(s) { try { s.getTracks().forEach(tr => tr.stop()); } catch (e) { } }
-  // Mede o tamanho real da imagem (depois da rotação feita pelo aparelho).
+  // Mede o tamanho real da imagem (espera um pouco: alguns aparelhos giram depois do 1º quadro).
   function medirStream(s) {
     return new Promise(ok => {
       const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.srcObject = s;
       let feito = false;
       const fim = () => { if (feito) return; feito = true; const r = { w: v.videoWidth, h: v.videoHeight }; v.srcObject = null; ok(r); };
-      v.onloadeddata = () => setTimeout(fim, 150);
+      v.onloadeddata = () => setTimeout(fim, 600);
       v.play().catch(() => { });
       setTimeout(fim, 3000);
     });
@@ -297,14 +351,17 @@
   async function abrirStreamEmPe() {
     const querEmPe = telaEmPe();
     let reserva = null;
+    tentativasCamera.length = 0;
     for (const c of CANDIDATOS_CAMERA) {
       let s;
       try { s = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: cfg.camera }, c) }); }
       catch (e) {
+        tentativasCamera.push({ pedido: c, erro: e && e.name });
         if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
         continue; // configuração não suportada: tenta a próxima
       }
       const d = await medirStream(s);
+      tentativasCamera.push({ pedido: c, w: d.w, h: d.h });
       if (!querEmPe || d.h > d.w) { if (reserva) pararStream(reserva.s); return { s, w: d.w, h: d.h, emPe: d.h > d.w }; }
       if (!reserva || d.h > reserva.h) { if (reserva) pararStream(reserva.s); reserva = { s, w: d.w, h: d.h, emPe: false }; }
       else pararStream(s);
@@ -313,15 +370,64 @@
     return reserva;
   }
 
-  function ajustarProcessamento() {
+  function prepararQuadro() {
+    const v = $('#video'), vw = v.videoWidth, vh = v.videoHeight;
+    if (!vw || !vh) return false;
+    const deitar = rot === 90 || rot === -90;
+    let qW = deitar ? vh : vw, qH = deitar ? vw : vh;
+    const e = Math.min(1, QUADRO_MAX / Math.max(qW, qH)); qW = Math.round(qW * e); qH = Math.round(qH * e);
+    if (!quadro) { quadro = $('#quadro'); qCtx = quadro.getContext('2d'); }
+    if (quadro.width !== qW || quadro.height !== qH) { quadro.width = qW; quadro.height = qH; }
+    const nW = Math.round(PROC_ALTURA * qW / qH);
+    if (!procCanvas || nW !== W) {
+      H = PROC_ALTURA; W = nW;
+      procCanvas = document.createElement('canvas'); procCanvas.width = W; procCanvas.height = H;
+      procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    $('#infoCam').textContent = 'Câmera ' + vw + '×' + vh + (rot ? ' · girada ' + rot + '°' : '') + (qH > qW ? ' · em pé' : ' · deitada');
+    $('#avisoCam').style.display = (telaEmPe() && qW > qH) ? '' : 'none';
+    return true;
+  }
+  function desenharQuadro() {
+    const v = $('#video'), qW = quadro.width, qH = quadro.height;
+    qCtx.save();
+    if (rot === 90) { qCtx.translate(qW, 0); qCtx.rotate(Math.PI / 2); qCtx.drawImage(v, 0, 0, qH, qW); }       // esquerda vira topo
+    else if (rot === -90) { qCtx.translate(0, qH); qCtx.rotate(-Math.PI / 2); qCtx.drawImage(v, 0, 0, qH, qW); } // direita vira topo
+    else if (rot === 180) { qCtx.translate(qW, qH); qCtx.rotate(Math.PI); qCtx.drawImage(v, 0, 0, qW, qH); }
+    else qCtx.drawImage(v, 0, 0, qW, qH);
+    qCtx.restore();
+  }
+  const normRot = r => { r = ((r % 360) + 540) % 360 - 180; return r === -180 ? 180 : r; };
+  function girarPara(r, manual) {
+    rot = normRot(r); deitadoCont = 0; semPessoaDesde = null;
+    if (manual) rotManual = true;
+    if (S) { S.anterior = null; S.enqOk = false; }
+    prepararQuadro();
+  }
+  // Se a pessoa aparece deitada na imagem, gira a imagem sozinho.
+  function verificarRotacao(lm, t) {
+    if (rotManual) return false;
     const v = $('#video');
-    if (!v.videoWidth || !v.videoHeight) return;
-    const nW = Math.round(PROC_ALTURA * v.videoWidth / v.videoHeight);
-    if (procCanvas && nW === W && H === PROC_ALTURA) return;
-    H = PROC_ALTURA; W = nW;
-    procCanvas = document.createElement('canvas'); procCanvas.width = W; procCanvas.height = H;
-    procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
-    $('#infoCam').textContent = 'Câmera ' + v.videoWidth + '×' + v.videoHeight + (v.videoHeight > v.videoWidth ? ' (em pé)' : ' (deitada)');
+    if (!lm) {
+      if (S && S.jaViu) return false;
+      if (semPessoaDesde == null) semPessoaDesde = t;
+      // ninguém detectado ainda e imagem deitada com o celular em pé: experimenta as posições
+      if (t - semPessoaDesde > 3000 && telaEmPe() && v.videoWidth > v.videoHeight) {
+        const seq = [0, 90, -90]; girarPara(seq[(seq.indexOf(rot) + 1) % 3]); return true;
+      }
+      return false;
+    }
+    semPessoaDesde = null;
+    const vis = i => (lm[i].visibility == null ? 1 : lm[i].visibility) >= 0.5;
+    if (!(vis(11) || vis(12)) || !(vis(23) || vis(24))) return false;
+    const dx = ((lm[23].x + lm[24].x) - (lm[11].x + lm[12].x)) / 2 * quadro.width;
+    const dy = ((lm[23].y + lm[24].y) - (lm[11].y + lm[12].y)) / 2 * quadro.height;
+    let delta = 0;
+    if (Math.abs(dx) > 1.5 * Math.abs(dy)) delta = dx > 0 ? 90 : -90;  // cabeça à esquerda → gira horário
+    else if (dy < 0 && -dy > 1.5 * Math.abs(dx)) delta = 180;          // de cabeça para baixo
+    if (!delta) { deitadoCont = 0; if (S) S.jaViu = true; return false; }
+    if (++deitadoCont >= 4) { girarPara(rot + delta); return true; }
+    return false;
   }
 
   async function iniciarCamera() {
@@ -337,9 +443,8 @@
     await v.play().catch(() => { });
     await new Promise(ok => { if (v.videoWidth) ok(); else v.onloadedmetadata = () => ok(); });
     $('#palco').classList.toggle('espelho', cfg.camera === 'user');
-    v.onresize = ajustarProcessamento; // se o aparelho girar a imagem depois
-    procCanvas = null; ajustarProcessamento();
-    $('#avisoCam').style.display = (telaEmPe() && !(v.videoHeight > v.videoWidth)) ? '' : 'none';
+    rot = 0; rotManual = false; deitadoCont = 0; semPessoaDesde = null; procCanvas = null;
+    prepararQuadro();
   }
 
   async function iniciarDetector() {
@@ -353,7 +458,9 @@
 
   function aoResultado(res) {
     const t = performance.now();
-    if (!res.poseLandmarks || !res.segmentationMask) { processarQuadro(null, null, W, H, t); return; }
+    const lm = res.poseLandmarks || null;
+    if (verificarRotacao(lm, t)) return;
+    if (!lm || !res.segmentationMask) { processarQuadro(null, null, W, H, t); return; }
     procCtx.clearRect(0, 0, W, H);
     procCtx.drawImage(res.segmentationMask, 0, 0, W, H);
     const d = procCtx.getImageData(0, 0, W, H).data;
@@ -363,14 +470,15 @@
     }
     const off = canalAlfa ? 3 : 0, mask = new Uint8Array(W * H);
     for (let i = 0, j = off; i < mask.length; i++, j += 4) mask[i] = d[j];
-    processarQuadro(res.poseLandmarks, mask, W, H, t);
+    processarQuadro(lm, mask, W, H, t);
   }
 
   async function laco() {
     if (!rodando) return;
     const v = $('#video');
-    if (v.readyState >= 2) {
-      try { await pose.send({ image: v }); } catch (e) { console.error(e); }
+    if (v.readyState >= 2 && prepararQuadro()) {
+      desenharQuadro();
+      try { await pose.send({ image: quadro }); } catch (e) { console.error(e); }
     }
     if (rodando) requestAnimationFrame(laco);
   }
@@ -392,7 +500,7 @@
     if (!gravarJSON(LS_CFG, cfg)) toast('Atenção: não consegui salvar suas configurações neste aparelho.', true);
     try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { }
     Voz.falar('Vamos começar. Apoie o celular em pé e afaste-se até eu ver o seu corpo inteiro.');
-    S = novoEstado(); Instr.zerar(); canalAlfa = null;
+    S = novoEstado(); Instr.zerar(); canalAlfa = null; Diag.quadros = [];
     mostrarTela('telaScanner'); irPara('enquadrar');
     $('#instrucao').textContent = 'Afaste-se até eu ver o seu corpo inteiro, da cabeça aos pés.';
     if (MODO_TESTE) { $('#carregando').style.display = 'none'; return; }
@@ -577,6 +685,8 @@
   }));
   $('#btnComecar').addEventListener('click', comecar);
   $('#btnCancelar').addEventListener('click', cancelar);
+  $('#btnGirar').addEventListener('click', () => { girarPara(rot + 90, true); toast('Imagem girada ' + rot + '°'); });
+  $('#btnDiag').addEventListener('click', () => Diag.exportar());
   $('#btnVoz').addEventListener('click', () => {
     Voz.ativa = !Voz.ativa; $('#ondaVoz').style.opacity = Voz.ativa ? 1 : 0.15;
     if (!Voz.ativa) try { speechSynthesis.cancel(); } catch (e) { }
@@ -623,6 +733,7 @@
     estado: () => (S ? S.estado : null),
     instrucao: () => $('#instrucao').textContent,
     ultimaFala: () => Voz.ultimoTexto,
-    exportacao: () => dadosExportacao()
+    exportacao: () => dadosExportacao(),
+    rotacao: () => rot
   };
 })();

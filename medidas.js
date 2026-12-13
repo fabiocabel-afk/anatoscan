@@ -132,6 +132,11 @@
     const lv = limitesVerticais(m, P, T);
     if (!lv) return { ok: false, motivo: 'silhueta' };
     const H = lv.base - lv.topo + 1;
+    // Confere a silhueta com os pontos do corpo: se ela "perdeu" a cabeça ou os pés, descarta o quadro.
+    const pesc = Math.max(yS - P.NOSE.y, T * 0.2);
+    if (lv.topo > P.NOSE.y - 0.75 * pesc + 0.6 * pesc) return { ok: false, motivo: 'mascaraCabeca' };
+    const pesV = [P.HEEL_L, P.HEEL_R, P.FT_L, P.FT_R].filter(p => p.v >= 0.5).map(p => p.y);
+    if (pesV.length && lv.base < Math.max.apply(null, pesV) - 0.25 * pesc) return { ok: false, motivo: 'mascaraPes' };
     const avisos = [];
 
     const centroX = f => f <= 0 ? sh.x : f >= 1 ? hp.x : sh.x + (hp.x - sh.x) * f;
