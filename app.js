@@ -1,0 +1,546 @@
+/* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
+(function () {
+  'use strict';
+  const APP_VERSION = '1.0.0';
+  const M = window.Medidas;
+  const $ = s => document.querySelector(s);
+  const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
+  const N_CAPTURAS = 12;          // quadros parados usados em cada vista
+  const LS_CFG = 'anatoscan.cfg';
+  const LS_ULTIMO = 'anatoscan.ultimo';
+  const PROC_ALTURA = 640;        // altura (px) da imagem processada
+
+  $('#versao').textContent = 'v' + APP_VERSION;
+
+  // ---------- armazenamento (com verificação: erro de gravação é tratado como grave) ----------
+  function lerJSON(chave) { try { const s = localStorage.getItem(chave); return s ? JSON.parse(s) : null; } catch (e) { return null; } }
+  function gravarJSON(chave, obj) {
+    try {
+      const s = JSON.stringify(obj);
+      localStorage.setItem(chave, s);
+      return localStorage.getItem(chave) === s;
+    } catch (e) { return false; }
+  }
+  const cfg = Object.assign({ alturaCm: null, camera: 'user' }, lerJSON(LS_CFG) || {});
+
+  function toast(msg, erro) {
+    const t = $('#toast'); t.textContent = msg; t.className = 'vis' + (erro ? ' erro' : '');
+    clearTimeout(toast._t); toast._t = setTimeout(() => { t.className = ''; }, erro ? 5000 : 2500);
+  }
+  function mostrarTela(id) { document.querySelectorAll('.tela').forEach(t => t.classList.toggle('ativa', t.id === id)); }
+
+  // ---------- voz e bipes ----------
+  const Voz = {
+    ativa: true, voz: null,
+    iniciar() {
+      if (!('speechSynthesis' in window)) { this.ativa = false; return; }
+      const escolher = () => {
+        const vs = speechSynthesis.getVoices();
+        this.voz = vs.find(v => /pt[-_]BR/i.test(v.lang)) || vs.find(v => /^pt/i.test(v.lang)) || null;
+      };
+      escolher(); speechSynthesis.onvoiceschanged = escolher;
+    },
+    falar(txt) {
+      Voz.ultimoTexto = txt;
+      if (!this.ativa || !('speechSynthesis' in window)) return;
+      try {
+        speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(txt);
+        u.lang = 'pt-BR'; if (this.voz) u.voice = this.voz; u.rate = 1.02;
+        speechSynthesis.speak(u);
+      } catch (e) { /* sem voz: segue só com texto */ }
+    }
+  };
+  let audioCtx = null;
+  function bipe(freq, dur) {
+    try {
+      if (!audioCtx) return;
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.setValueAtTime(0.18, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+      o.start(); o.stop(audioCtx.currentTime + dur);
+    } catch (e) { }
+  }
+
+  // Instrução com "anti-tremedeira": só troca se a nova se mantiver por 0,6 s.
+  const Instr = {
+    chave: null, cand: null, candT: 0, falaT: 0,
+    definir(chave, msg, t, imediato) {
+      if (chave === this.chave) {
+        if (t - this.falaT > 8000) { Voz.falar(msg); this.falaT = t; }
+        return;
+      }
+      if (chave !== this.cand) { this.cand = chave; this.candT = t; }
+      if (imediato || t - this.candT >= 600) {
+        this.chave = chave; this.cand = chave;
+        $('#instrucao').textContent = msg; Voz.falar(msg); this.falaT = t;
+      }
+    },
+    zerar() { this.chave = null; this.cand = null; }
+  };
+
+  // ---------- estado do escaneamento ----------
+  const ETAPAS = { enquadrar: 0, posicao: 1, frente: 2, girar: 3, lado: 4, pronto: 5 };
+  const NOMES = ['Enquadrar', 'Posição', 'Frente', 'Girar', 'Lado', 'Pronto'];
+  let S = null;
+  function novoEstado() {
+    return { estado: 'enquadrar', capt: [], paradoDesde: null, anterior: null, frente: null, lado: null, razaoFrente: null, imgFrente: null, imgLado: null };
+  }
+  function irPara(estado) {
+    S.estado = estado; S.capt = []; S.paradoDesde = null;
+    const e = ETAPAS[estado];
+    document.querySelectorAll('#etapas i').forEach((el, i) => { el.className = i < e ? 'feito' : i === e ? 'atual' : ''; });
+    $('#nomeEtapa').textContent = NOMES[e];
+    progresso(0);
+  }
+  function progresso(p) {
+    $('#prog').classList.toggle('vis', p > 0);
+    $('#prog b').style.width = Math.round(p * 100) + '%';
+  }
+
+  const PONTOS_MOV = [0, 11, 12, 23, 24, 25, 26, 27, 28];
+  function movimento(lm) {
+    if (!S.anterior) { S.anterior = lm; return 1; }
+    const t = Math.abs(((lm[23].y + lm[24].y) - (lm[11].y + lm[12].y)) / 2) || 0.2;
+    let soma = 0;
+    for (const i of PONTOS_MOV) soma += Math.hypot(lm[i].x - S.anterior[i].x, lm[i].y - S.anterior[i].y);
+    S.anterior = lm.map(p => ({ x: p.x, y: p.y }));
+    return soma / PONTOS_MOV.length / t;
+  }
+
+  function enquadramento(m, P, lm, vista) {
+    const vis = i => (lm[i].visibility == null ? 1 : lm[i].visibility) >= 0.5;
+    const par = (a, b) => vis(a) || vis(b);
+    if (!vis(0) && !par(11, 12)) return { ok: false, chave: 'cabeca', msg: 'Não estou vendo sua cabeça e seus ombros. Afaste-se um pouco.' };
+    if (!par(27, 28) || !par(29, 30)) return { ok: false, chave: 'pes', msg: 'Afaste-se um pouco: preciso ver os seus pés.' };
+    if (!par(23, 24) || !par(11, 12)) return { ok: false, chave: 'corpo', msg: 'Fique com o corpo inteiro na frente da câmera.' };
+    const T = Math.abs((P.HIP_L.y + P.HIP_R.y) / 2 - (P.SH_L.y + P.SH_R.y) / 2);
+    const lv = M.limitesVerticais(m, P, Math.max(T, 10));
+    if (!lv) return { ok: false, chave: 'silhueta', msg: 'Não consegui separar você do fundo. Procure um fundo mais liso e com mais luz.' };
+    if (lv.topo <= 2) return { ok: false, chave: 'topo', msg: 'Sua cabeça está cortada. Afaste-se um pouco.' };
+    if (lv.base >= m.h - 3) return { ok: false, chave: 'base', msg: 'Seus pés estão cortados. Afaste-se um pouco.' };
+    const alt = lv.base - lv.topo;
+    if (alt < m.h * 0.55) return { ok: false, chave: 'perto', msg: 'Aproxime-se um pouco da câmera.' };
+    const cx = (P.HIP_L.x + P.HIP_R.x) / 2 / m.w;
+    // imagem "crua": o lado esquerdo da imagem é o lado direito da pessoa
+    if (cx < 0.3) return { ok: false, chave: 'esq', msg: 'Dê um passo para a sua esquerda.' };
+    if (cx > 0.7) return { ok: false, chave: 'dir', msg: 'Dê um passo para a sua direita.' };
+    return { ok: true, T };
+  }
+
+  function poseFrente(P, T) {
+    const razao = M.dist(P.SH_L, P.SH_R) / T;
+    if (razao < 0.45) return { ok: false, chave: 'deFrente', msg: 'Fique de frente para a câmera.' };
+    const aE = M.anguloBraco(P.SH_L, P.WR_L), aD = M.anguloBraco(P.SH_R, P.WR_R);
+    if (Math.min(aE, aD) < 22) return { ok: false, chave: 'abrirBracos', msg: 'Abra um pouco os braços, afastando as mãos do corpo, como um A.' };
+    if (Math.max(aE, aD) > 55) return { ok: false, chave: 'baixarBracos', msg: 'Abaixe um pouco os braços.' };
+    const pes = M.dist(P.AN_L, P.AN_R) / Math.max(M.dist(P.HIP_L, P.HIP_R), 1);
+    if (pes < 1.25) return { ok: false, chave: 'abrirPes', msg: 'Afaste um pouco os pés, na largura dos ombros.' };
+    if (pes > 2.8) return { ok: false, chave: 'fecharPes', msg: 'Aproxime um pouco os pés.' };
+    return { ok: true, razao };
+  }
+
+  /* Núcleo: recebe um quadro (pontos + máscara) e avança as etapas.
+     t = tempo em ms (performance.now). Exposto para os testes. */
+  function processarQuadro(lm, mask, W, H, t) {
+    if (!S || S.estado === 'pronto') return;
+    if (!lm || !mask) {
+      S.anterior = null; S.paradoDesde = null; S.capt = [];
+      if (S.estado === 'frente') irPara('posicao');
+      if (S.estado === 'lado') irPara('girar');
+      Instr.definir('semPessoa', 'Não estou vendo você. Fique em frente à câmera, a uns 2 a 3 metros.', t);
+      desenharOverlay(null, null, W, H);
+      return;
+    }
+    const m = new M.Mascara(mask, W, H);
+    const P = M.pontos(lm, W, H);
+    desenharOverlay(lm, mask, W, H);
+    const enq = enquadramento(m, P, lm);
+    const mov = movimento(lm);
+
+    switch (S.estado) {
+      case 'enquadrar':
+        if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
+        bipe(660, 0.12);
+        irPara('posicao');
+        Instr.definir('posA', 'Ótimo, estou te vendo inteiro. Abra um pouco os braços e afaste os pés.', t, true);
+        return;
+
+      case 'posicao': {
+        if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
+        const p = poseFrente(P, enq.T);
+        if (!p.ok) return Instr.definir(p.chave, p.msg, t);
+        irPara('frente');
+        Instr.definir('paradoFrente', 'Perfeito. Fique parado assim.', t, true);
+        return;
+      }
+
+      case 'frente': {
+        const p = enq.ok ? poseFrente(P, enq.T) : enq;
+        if (!p.ok) { irPara('posicao'); return Instr.definir(p.chave, p.msg, t); }
+        if (!capturar(m, lm, mov, t, 'frente')) return;
+        S.frente = M.agregar(S.capt);
+        S.razaoFrente = S.frente && S.frente.razaoOmbros;
+        S.imgFrente = fotoSilhueta(mask, W, H);
+        bipe(880, 0.2);
+        irPara('girar');
+        Instr.definir('girar', 'Frente pronta! Agora gire devagar para a sua esquerda, até ficar de lado para mim.', t, true);
+        return;
+      }
+
+      case 'girar': {
+        if (!enq.ok) return Instr.definir(enq.chave, enq.msg, t);
+        const razao = M.dist(P.SH_L, P.SH_R) / enq.T;
+        if (razao > (S.razaoFrente || 0.7) * 0.35) return Instr.definir('girarMais', 'Continue girando devagar até ficar de lado.', t);
+        irPara('lado');
+        Instr.definir('paradoLado', 'Isso. Fique parado de lado.', t, true);
+        return;
+      }
+
+      case 'lado': {
+        if (!enq.ok) { irPara('girar'); return Instr.definir(enq.chave, enq.msg, t); }
+        const razao = M.dist(P.SH_L, P.SH_R) / enq.T;
+        if (razao > (S.razaoFrente || 0.7) * 0.45) { irPara('girar'); return Instr.definir('girarMais', 'Gire mais um pouco, até ficar de lado.', t); }
+        if (!capturar(m, lm, mov, t, 'lado')) return;
+        S.lado = M.agregar(S.capt);
+        S.imgLado = fotoSilhueta(mask, W, H);
+        bipe(990, 0.3);
+        irPara('pronto');
+        Instr.definir('pronto', 'Escaneamento concluído. Pode voltar para o celular.', t, true);
+        concluir();
+        return;
+      }
+    }
+  }
+
+  // Junta quadros só enquanto a pessoa está parada. Retorna true quando completou.
+  function capturar(m, lm, mov, t, vista) {
+    if (mov > 0.02) {
+      if (S.capt.length) { S.capt = []; progresso(0); }
+      S.paradoDesde = null;
+      Instr.definir('parado_' + vista, 'Fique parado, por favor.', t);
+      return false;
+    }
+    if (S.paradoDesde == null) S.paradoDesde = t;
+    if (t - S.paradoDesde < 500) return false;
+    const a = M.analisar(m, lm, vista);
+    if (a.ok) S.capt.push(a);
+    progresso(S.capt.length / N_CAPTURAS);
+    return S.capt.length >= N_CAPTURAS;
+  }
+
+  // ---------- desenho ----------
+  let ovCtx = null, ovImg = null;
+  const OSSOS = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [27, 29], [28, 30]];
+  function desenharOverlay(lm, mask, W, H) {
+    const cv = $('#overlay');
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; ovImg = null; }
+    ovCtx = ovCtx || cv.getContext('2d');
+    ovCtx.clearRect(0, 0, W, H);
+    if (!lm || !mask) return;
+    if (!ovImg) ovImg = ovCtx.createImageData(W, H);
+    const d = ovImg.data;
+    for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
+      d[j] = 154; d[j + 1] = 95; d[j + 2] = 208; d[j + 3] = mask[i] * 0.35;
+    }
+    ovCtx.putImageData(ovImg, 0, 0);
+    ovCtx.strokeStyle = '#99CC33'; ovCtx.lineWidth = 3; ovCtx.lineCap = 'round';
+    for (const [a, b] of OSSOS) {
+      if ((lm[a].visibility ?? 1) < 0.5 || (lm[b].visibility ?? 1) < 0.5) continue;
+      ovCtx.beginPath(); ovCtx.moveTo(lm[a].x * W, lm[a].y * H); ovCtx.lineTo(lm[b].x * W, lm[b].y * H); ovCtx.stroke();
+    }
+  }
+  // Guarda só a silhueta (sem foto da pessoa), em meia resolução.
+  function fotoSilhueta(mask, W, H) {
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const x = c.getContext('2d'), img = x.createImageData(W, H);
+    for (let i = 0, j = 0; i < mask.length; i++, j += 4) { img.data[j] = 100; img.data[j + 1] = 42; img.data[j + 2] = 144; img.data[j + 3] = mask[i]; }
+    x.putImageData(img, 0, 0);
+    const c2 = document.createElement('canvas'); c2.width = Math.round(W / 2); c2.height = Math.round(H / 2);
+    c2.getContext('2d').drawImage(c, 0, 0, c2.width, c2.height);
+    return c2.toDataURL('image/png');
+  }
+
+  // ---------- câmera + MediaPipe ----------
+  let stream = null, pose = null, rodando = false, procCanvas = null, procCtx = null, canalAlfa = null, W = 0, H = 0;
+
+  function carregarScript(src) {
+    return new Promise((ok, falha) => {
+      const s = document.createElement('script'); s.src = src; s.onload = ok;
+      s.onerror = () => falha(new Error('Não consegui carregar ' + src)); document.head.appendChild(s);
+    });
+  }
+
+  async function iniciarCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Este navegador não libera a câmera. Abra pelo endereço https do app.');
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: cfg.camera, width: { ideal: 720 }, height: { ideal: 1280 } } });
+    } catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw new Error('A câmera foi bloqueada. Libere a permissão da câmera para este site e tente de novo.');
+      throw new Error('Não consegui abrir a câmera (' + (e && e.name || 'erro') + ').');
+    }
+    const v = $('#video'); v.srcObject = stream;
+    await v.play().catch(() => { });
+    await new Promise(r => { if (v.videoWidth) r(); else v.onloadedmetadata = () => r(); });
+    $('#palco').classList.toggle('espelho', cfg.camera === 'user');
+    H = PROC_ALTURA; W = Math.round(PROC_ALTURA * v.videoWidth / v.videoHeight);
+    procCanvas = document.createElement('canvas'); procCanvas.width = W; procCanvas.height = H;
+    procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  async function iniciarDetector() {
+    $('#txtCarregando').textContent = 'Carregando o detector de corpo… (só na primeira vez demora mais)';
+    if (!window.Pose) await carregarScript('vendor/pose/pose.js');
+    pose = new window.Pose({ locateFile: f => 'vendor/pose/' + f });
+    pose.setOptions({ modelComplexity: 1, smoothLandmarks: true, enableSegmentation: true, smoothSegmentation: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+    pose.onResults(aoResultado);
+    await pose.initialize();
+  }
+
+  function aoResultado(res) {
+    const t = performance.now();
+    if (!res.poseLandmarks || !res.segmentationMask) { processarQuadro(null, null, W, H, t); return; }
+    procCtx.clearRect(0, 0, W, H);
+    procCtx.drawImage(res.segmentationMask, 0, 0, W, H);
+    const d = procCtx.getImageData(0, 0, W, H).data;
+    if (canalAlfa === null) { // descobre em qual canal vem a máscara
+      let minA = 255; for (let i = 3; i < d.length; i += 4) if (d[i] < minA) { minA = d[i]; if (minA < 255) break; }
+      canalAlfa = minA < 255;
+    }
+    const off = canalAlfa ? 3 : 0, mask = new Uint8Array(W * H);
+    for (let i = 0, j = off; i < mask.length; i++, j += 4) mask[i] = d[j];
+    processarQuadro(res.poseLandmarks, mask, W, H, t);
+  }
+
+  async function laco() {
+    if (!rodando) return;
+    const v = $('#video');
+    if (v.readyState >= 2) {
+      try { await pose.send({ image: v }); } catch (e) { console.error(e); }
+    }
+    if (rodando) requestAnimationFrame(laco);
+  }
+
+  function pararCamera() {
+    rodando = false;
+    if (stream) { stream.getTracks().forEach(tr => tr.stop()); stream = null; }
+    try { speechSynthesis.cancel(); } catch (e) { }
+  }
+
+  async function comecar() {
+    const alt = parseFloat(String($('#altura').value).replace(',', '.'));
+    if (!(alt >= 100 && alt <= 230)) { $('#erroInicio').textContent = 'Informe sua altura em centímetros (entre 100 e 230).'; return; }
+    $('#erroInicio').textContent = '';
+    cfg.alturaCm = alt;
+    if (!gravarJSON(LS_CFG, cfg)) toast('Atenção: não consegui salvar suas configurações neste aparelho.', true);
+    try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { }
+    Voz.falar('Vamos começar. Apoie o celular em pé e afaste-se até eu ver o seu corpo inteiro.');
+    S = novoEstado(); Instr.zerar(); canalAlfa = null;
+    mostrarTela('telaScanner'); irPara('enquadrar');
+    $('#instrucao').textContent = 'Afaste-se até eu ver o seu corpo inteiro, da cabeça aos pés.';
+    if (MODO_TESTE) { $('#carregando').style.display = 'none'; return; }
+    $('#carregando').style.display = 'flex';
+    try {
+      $('#txtCarregando').textContent = 'Abrindo a câmera…';
+      await iniciarCamera();
+      await iniciarDetector();
+      $('#carregando').style.display = 'none';
+      rodando = true; laco();
+    } catch (e) {
+      pararCamera();
+      $('#carregando').style.display = 'flex';
+      $('#txtCarregando').innerHTML = '';
+      const p = document.createElement('div'); p.textContent = e.message || String(e);
+      const b = document.createElement('button'); b.className = 'btn sec'; b.textContent = 'Voltar'; b.onclick = cancelar;
+      $('#txtCarregando').append(p, b);
+      $('.giro').style.display = 'none';
+    }
+  }
+
+  function cancelar() {
+    pararCamera(); S = null;
+    $('.giro').style.display = '';
+    mostrarTela('telaInicio'); atualizarInicio();
+  }
+
+  // ---------- resultado ----------
+  let ultimo = null;
+  function concluir() {
+    pararCamera();
+    ultimo = { data: new Date().toISOString(), alturaCm: cfg.alturaCm, frente: S.frente, lado: S.lado, imgFrente: S.imgFrente, imgLado: S.imgLado, versao: APP_VERSION };
+    salvarUltimo();
+    setTimeout(() => mostrarResultado(), MODO_TESTE ? 0 : 1200);
+  }
+  function salvarUltimo() {
+    if (gravarJSON(LS_ULTIMO, ultimo)) return true;
+    // tenta sem as imagens (ocupam mais espaço)
+    const leve = Object.assign({}, ultimo, { imgFrente: null, imgLado: null });
+    if (gravarJSON(LS_ULTIMO, leve)) { toast('Medidas salvas, mas sem as imagens das silhuetas (pouco espaço no aparelho).', true); return true; }
+    toast('ERRO: não consegui salvar este resultado no aparelho. Exporte o arquivo agora para não perder.', true);
+    return false;
+  }
+
+  const ROTULOS = [
+    ['pescoco', 'Pescoço', 'baixa'], ['peito', 'Peito (tórax)'], ['cintura', 'Cintura'], ['quadril', 'Quadril'],
+    ['braco_dir', 'Braço direito', 'media'], ['braco_esq', 'Braço esquerdo', 'media'],
+    ['antebraco_dir', 'Antebraço direito', 'media'], ['antebraco_esq', 'Antebraço esquerdo', 'media'],
+    ['punho_dir', 'Punho direito', 'baixa'], ['punho_esq', 'Punho esquerdo', 'baixa'],
+    ['coxa_dir', 'Coxa direita'], ['coxa_esq', 'Coxa esquerda'],
+    ['panturrilha_dir', 'Panturrilha direita'], ['panturrilha_esq', 'Panturrilha esquerda'],
+    ['tornozelo_dir', 'Tornozelo direito', 'baixa'], ['tornozelo_esq', 'Tornozelo esquerdo', 'baixa']
+  ];
+  const ROT_COMP = [['larguraOmbros', 'Largura dos ombros'], ['larguraQuadril', 'Largura do quadril'], ['tronco', 'Tronco (ombro ao quadril)'],
+    ['braco', 'Braço (ombro ao cotovelo)'], ['antebraco', 'Antebraço (cotovelo ao punho)'], ['coxa', 'Coxa (quadril ao joelho)'], ['perna', 'Perna (joelho ao tornozelo)']];
+  const AVISOS = {
+    bracoEncostado: 'Os braços pareceram encostar no corpo. Isso pode aumentar peito, cintura ou quadril. No próximo, abra um pouco mais os braços.',
+    coxasEncostadas: 'As coxas pareceram encostadas. Afaste um pouco mais os pés no próximo.',
+    semLado: 'A vista de lado não foi capturada: as medidas do tronco ficaram incompletas.',
+    ladoIncompleto: 'Você talvez não estivesse totalmente de lado. Peito, cintura e quadril podem ter ficado imprecisos.'
+  };
+  const fmt = v => (v == null ? '—' : String(v).replace('.', ','));
+
+  function mostrarResultado() {
+    if (!ultimo || !ultimo.frente) return;
+    mostrarTela('telaResultado');
+    $('#alturaRes').value = ultimo.alturaCm;
+    $('#dataResultado').textContent = new Date(ultimo.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+    renderMedidas();
+    desenharSil('#silFrente', ultimo.imgFrente, ultimo.frente, 'frente');
+    desenharSil('#silLado', ultimo.imgLado, ultimo.lado, 'lado');
+  }
+
+  function renderMedidas() {
+    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm);
+    ultimo._calc = r;
+    const av = $('#avisos'); av.innerHTML = '';
+    if (r.avisos.length) r.avisos.forEach(a => { const d = document.createElement('div'); d.className = 'aviso'; d.textContent = AVISOS[a] || a; av.appendChild(d); });
+    else { const d = document.createElement('div'); d.className = 'ok-msg'; d.textContent = 'Escaneamento sem problemas detectados.'; av.appendChild(d); }
+
+    const lc = $('#listaCirc');
+    const fitas = {}; lc.querySelectorAll('input[data-k]').forEach(i => { fitas[i.dataset.k] = i.value; });
+    lc.innerHTML = '';
+    for (const [k, nome, prec] of ROTULOS) {
+      const c = r.circ[k];
+      const el = document.createElement('div'); el.className = 'med';
+      const chip = prec === 'baixa' ? '<span class="chip baixa">precisão baixa</span>' : prec === 'media' ? '<span class="chip media">só de frente</span>' : '';
+      el.innerHTML = `<div class="l1"><div class="nome">${nome}${chip}</div><div class="val">${fmt(c && c.cm)} <small>cm</small></div></div>` +
+        `<div class="info">${c ? (c.profundidade != null ? `largura ${fmt(c.largura)} × profundidade ${fmt(c.profundidade)} cm` : `largura ${fmt(c.largura)} cm, considerando seção redonda`) : 'não foi possível medir'}</div>` +
+        `<div class="fita">Fita métrica: <input type="number" inputmode="decimal" step="0.1" data-k="${k}" placeholder="cm"> <span class="dif" data-d="${k}"></span></div>`;
+      lc.appendChild(el);
+      const inp = el.querySelector('input'); inp.value = fitas[k] || '';
+      const atualizar = () => {
+        const v = parseFloat(String(inp.value).replace(',', '.')), sp = el.querySelector('.dif');
+        if (!(v > 0) || !c) { sp.textContent = ''; return; }
+        const d = c.cm - v, pct = Math.abs(d) / v * 100;
+        sp.className = 'dif ' + (pct <= 3 ? 'bom' : pct <= 7 ? 'medio' : 'ruim');
+        sp.textContent = (d > 0 ? '+' : '') + fmt(Math.round(d * 10) / 10) + ' cm (' + fmt(Math.round(pct * 10) / 10) + '%)';
+      };
+      inp.addEventListener('input', atualizar); atualizar();
+    }
+    const lp = $('#listaComp'); lp.innerHTML = '';
+    for (const [k, nome] of ROT_COMP) {
+      const el = document.createElement('div'); el.className = 'med';
+      el.innerHTML = `<div class="l1"><div class="nome">${nome}</div><div class="val">${fmt(r.comp[k])} <small>cm</small></div></div>`;
+      lp.appendChild(el);
+    }
+  }
+
+  function desenharSil(sel, img, ag, vista) {
+    const cv = $(sel), ctx = cv.getContext('2d');
+    if (!ag || !ag.desenho) { cv.width = 10; cv.height = 10; return; }
+    const D = ag.desenho; cv.width = D.w; cv.height = D.h;
+    ctx.fillStyle = '#1b1522'; ctx.fillRect(0, 0, D.w, D.h);
+    const linhas = () => {
+      const niv = (ultimo._calc && ultimo._calc.niveis) || {};
+      ctx.lineWidth = 3; ctx.lineCap = 'round';
+      ctx.strokeStyle = '#99CC33';
+      for (const nome of ['peito', 'cintura', 'quadril']) {
+        if (niv[nome] == null) continue;
+        const L = D.linhas[M.idxDe(niv[nome])]; if (!L) continue;
+        ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke();
+      }
+      if (D.pescocoIdx != null && D.linhas[D.pescocoIdx]) { const L = D.linhas[D.pescocoIdx]; ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke(); }
+      ctx.strokeStyle = '#FF9901';
+      for (const k in D.membros) { const p = D.membros[k]; if (!p) continue; ctx.beginPath(); ctx.moveTo(p.a.x, p.a.y); ctx.lineTo(p.b.x, p.b.y); ctx.stroke(); }
+    };
+    if (img) { const im = new Image(); im.onload = () => { ctx.drawImage(im, 0, 0, D.w, D.h); linhas(); }; im.src = img; }
+    else linhas();
+    // a câmera frontal mostra espelhado; a silhueta do resultado também, para bater com o que a pessoa viu
+    cv.style.transform = cfg.camera === 'user' ? 'scaleX(-1)' : '';
+  }
+
+  function dadosExportacao() {
+    const r = M.calcular(ultimo.frente, ultimo.lado, ultimo.alturaCm);
+    const circ = {}; for (const k in r.circ) circ[k] = r.circ[k] ? r.circ[k].cm : null;
+    return {
+      formato: 'anatomotion-medidas', versao: 1, origem: 'AnatoScan ' + APP_VERSION,
+      data: ultimo.data, unidade: 'cm', alturaCm: ultimo.alturaCm,
+      circunferencias: circ, comprimentos: r.comp, perfilTronco: r.perfilTronco, avisos: r.avisos
+    };
+  }
+  function exportar() {
+    const dados = dadosExportacao();
+    const blob = new Blob([JSON.stringify(dados, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = 'anatomotion-medidas-' + dados.data.slice(0, 10) + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast('Arquivo gerado.');
+  }
+  async function copiar() {
+    const d = dadosExportacao();
+    const linhas = ['Medidas AnatoScan — ' + new Date(d.data).toLocaleDateString('pt-BR') + ' — altura ' + fmt(d.alturaCm) + ' cm'];
+    for (const [k, nome] of ROTULOS) linhas.push(nome + ': ' + fmt(d.circunferencias[k]) + ' cm');
+    try { await navigator.clipboard.writeText(linhas.join('\n')); toast('Medidas copiadas.'); }
+    catch (e) { toast('Não consegui copiar neste navegador.', true); }
+  }
+
+  $('#alturaRes').addEventListener('input', () => {
+    const v = parseFloat(String($('#alturaRes').value).replace(',', '.'));
+    if (!(v >= 100 && v <= 230)) { $('#erroAltura').textContent = 'Altura entre 100 e 230 cm.'; return; }
+    $('#erroAltura').textContent = '';
+    ultimo.alturaCm = v; cfg.alturaCm = v;
+    renderMedidas();
+    const okU = salvarUltimo(), okC = gravarJSON(LS_CFG, cfg);
+    if (!okC) toast('Atenção: não consegui salvar a nova altura.', true);
+    void okU;
+  });
+
+  // ---------- início ----------
+  function atualizarInicio() {
+    if (cfg.alturaCm) $('#altura').value = cfg.alturaCm;
+    document.querySelectorAll('#selCamera button').forEach(b => b.classList.toggle('on', b.dataset.cam === cfg.camera));
+    const u = lerJSON(LS_ULTIMO);
+    $('#btnUltimo').style.display = u && u.frente ? '' : 'none';
+  }
+  document.querySelectorAll('#selCamera button').forEach(b => b.addEventListener('click', () => {
+    cfg.camera = b.dataset.cam; gravarJSON(LS_CFG, cfg); atualizarInicio();
+  }));
+  $('#btnComecar').addEventListener('click', comecar);
+  $('#btnCancelar').addEventListener('click', cancelar);
+  $('#btnVoz').addEventListener('click', () => {
+    Voz.ativa = !Voz.ativa; $('#ondaVoz').style.opacity = Voz.ativa ? 1 : 0.15;
+    if (!Voz.ativa) try { speechSynthesis.cancel(); } catch (e) { }
+  });
+  $('#btnUltimo').addEventListener('click', () => { ultimo = lerJSON(LS_ULTIMO); mostrarResultado(); });
+  $('#btnExportar').addEventListener('click', exportar);
+  $('#btnCopiar').addEventListener('click', copiar);
+  $('#btnNovo').addEventListener('click', () => { mostrarTela('telaInicio'); atualizarInicio(); });
+
+  Voz.iniciar();
+  atualizarInicio();
+
+  if ('serviceWorker' in navigator && !MODO_TESTE && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    navigator.serviceWorker.register('sw.js').catch(() => { });
+  }
+
+  // Ganchos para testes automatizados
+  window.AnatoScan = {
+    versao: APP_VERSION, processarQuadro,
+    estado: () => (S ? S.estado : null),
+    instrucao: () => $('#instrucao').textContent,
+    ultimaFala: () => Voz.ultimoTexto,
+    exportacao: () => dadosExportacao()
+  };
+})();

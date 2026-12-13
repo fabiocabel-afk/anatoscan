@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1a1420">
+<title>AnatoScan</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icones/icone.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icones/icone-192.png">
+<style>
+:root{
+  --roxo:#642A90; --roxo-claro:#9a5fd0; --roxo-escuro:#3b1858;
+  --verde:#99CC33; --laranja:#FF9901; --rosa:#EC357D;
+  --fundo:#141018; --card:#211a29; --card2:#2a2134; --texto:#f2eef6; --suave:#b7aac6; --borda:#3a2e47;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--fundo);color:var(--texto);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+.tela{display:none;min-height:100%;flex-direction:column}
+.tela.ativa{display:flex}
+.logo{font-size:28px;font-weight:800;letter-spacing:.5px}
+.logo span{color:var(--roxo-claro)}
+.wrap{width:100%;max-width:560px;margin:0 auto;padding:20px 16px 32px}
+header.topo{display:flex;align-items:center;justify-content:space-between;padding:18px 16px 6px;max-width:560px;margin:0 auto;width:100%}
+.ver{font-size:12px;color:var(--suave)}
+.card{background:var(--card);border:1px solid var(--borda);border-radius:14px;padding:16px;margin-top:12px}
+.card h2{font-size:16px;margin-bottom:10px}
+.dicas{list-style:none;display:grid;gap:10px}
+.dicas li{display:flex;gap:10px;align-items:flex-start;color:var(--suave);font-size:14px;line-height:1.4}
+.dicas svg{flex:0 0 22px;margin-top:1px}
+label.campo{display:block;font-size:14px;color:var(--suave);margin-bottom:6px}
+.linha-altura{display:flex;align-items:center;gap:10px}
+input.num{width:120px;background:var(--card2);border:1px solid var(--borda);color:var(--texto);border-radius:10px;padding:12px;font-size:20px;font-weight:700;text-align:center}
+input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
+.sel{display:flex;gap:8px;margin-top:6px}
+.sel button{flex:1;padding:11px;border-radius:10px;background:var(--card2);border:1px solid var(--borda);font-size:14px}
+.sel button.on{background:var(--roxo);border-color:var(--roxo-claro)}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:15px;border-radius:12px;font-weight:700;font-size:16px;margin-top:14px}
+.btn.pri{background:var(--roxo)}
+.btn.pri:active{background:var(--roxo-escuro)}
+.btn.sec{background:var(--card2);border:1px solid var(--borda)}
+.erro{color:var(--rosa);font-size:14px;margin-top:8px;min-height:18px}
+/* scanner */
+#telaScanner{position:fixed;inset:0;background:#000;z-index:5}
+#palco{position:absolute;inset:0}
+#palco video,#palco canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#palco.espelho video,#palco.espelho canvas{transform:scaleX(-1)}
+.barra{position:absolute;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;display:flex;align-items:center;gap:8px;background:linear-gradient(#000c,#0000)}
+.etapas{flex:1;display:flex;gap:4px}
+.etapas i{flex:1;height:5px;border-radius:3px;background:#ffffff30}
+.etapas i.feito{background:var(--verde)}
+.etapas i.atual{background:var(--roxo-claro)}
+.icbtn{width:42px;height:42px;border-radius:50%;background:#0008;display:flex;align-items:center;justify-content:center}
+.rodape{position:absolute;left:0;right:0;bottom:0;padding:14px 16px calc(env(safe-area-inset-bottom) + 18px);background:linear-gradient(#0000,#000d 30%)}
+#nomeEtapa{font-size:13px;color:var(--roxo-claro);font-weight:700;text-transform:uppercase;letter-spacing:1px}
+#instrucao{font-size:24px;font-weight:700;line-height:1.25;margin-top:4px;text-shadow:0 2px 6px #000}
+.prog{height:8px;background:#ffffff25;border-radius:4px;margin-top:12px;overflow:hidden;opacity:0;transition:opacity .2s}
+.prog.vis{opacity:1}
+.prog b{display:block;height:100%;width:0;background:var(--verde);transition:width .15s}
+#carregando{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#000c;font-size:16px;text-align:center;padding:24px}
+.giro{width:46px;height:46px;border:4px solid #ffffff30;border-top-color:var(--roxo-claro);border-radius:50%;animation:g 1s linear infinite}
+@keyframes g{to{transform:rotate(360deg)}}
+/* resultado */
+.sils{display:flex;gap:10px}
+.sils figure{flex:1;background:var(--card2);border-radius:12px;padding:8px;text-align:center}
+.sils canvas{width:100%;height:auto;display:block}
+.sils figcaption{font-size:12px;color:var(--suave);margin-top:4px}
+.med{background:var(--card);border:1px solid var(--borda);border-radius:14px;padding:14px 16px;margin-top:10px}
+.med .l1{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.med .nome{font-size:15px;font-weight:600}
+.med .val{font-size:22px;font-weight:800;color:var(--texto)}
+.med .val small{font-size:13px;color:var(--suave);font-weight:600}
+.med .info{font-size:12px;color:var(--suave);margin-top:4px}
+.chip{display:inline-block;font-size:11px;padding:2px 8px;border-radius:20px;margin-left:6px;vertical-align:middle;font-weight:700}
+.chip.baixa{background:#FF990122;color:var(--laranja)}
+.chip.media{background:#9a5fd022;color:var(--roxo-claro)}
+.fita{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--suave)}
+.fita input{width:84px;background:var(--card2);border:1px solid var(--borda);color:var(--texto);border-radius:8px;padding:7px;font-size:15px;text-align:center}
+.dif{font-weight:700}
+.dif.bom{color:var(--verde)} .dif.medio{color:var(--laranja)} .dif.ruim{color:var(--rosa)}
+.secao{font-size:13px;color:var(--roxo-claro);font-weight:800;text-transform:uppercase;letter-spacing:1px;margin:22px 0 2px}
+.aviso{background:#FF990118;border:1px solid #FF990155;color:#ffd39a;border-radius:12px;padding:12px 14px;font-size:14px;margin-top:10px;line-height:1.4}
+.ok-msg{background:#99CC3318;border:1px solid #99CC3355;color:#d6f0a6;border-radius:12px;padding:12px 14px;font-size:14px;margin-top:10px}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--roxo);padding:12px 18px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:20;max-width:90%}
+#toast.vis{opacity:1}
+#toast.erro{background:#b3124f}
+</style>
+</head>
+<body>
+
+<!-- INÍCIO -->
+<section class="tela ativa" id="telaInicio">
+  <header class="topo"><div class="logo">Anato<span>Scan</span></div><div class="ver" id="versao"></div></header>
+  <div class="wrap">
+    <div class="card">
+      <h2>Antes de começar</h2>
+      <ul class="dicas">
+        <li><svg viewBox="0 0 24 24" width="22" height="22"><rect x="7" y="2" width="10" height="20" rx="2" fill="#642A90"/><rect x="9" y="4" width="6" height="13" fill="#9a5fd0"/></svg>Deixe o celular <b>em pé, apoiado</b>, mais ou menos na altura da cintura.</li>
+        <li><svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 3l9 17H3z" fill="#642A90"/><rect x="11" y="9" width="2" height="6" fill="#fff"/><rect x="11" y="16.5" width="2" height="2" fill="#fff"/></svg>Use <b>roupa justa</b> (roupa larga aumenta as medidas) e fique descalço.</li>
+        <li><svg viewBox="0 0 24 24" width="22" height="22"><rect x="2" y="4" width="20" height="16" rx="2" fill="#642A90"/><rect x="5" y="7" width="14" height="10" fill="#9a5fd0"/></svg>Fundo o mais <b>liso</b> possível, com boa luz. Espaço de 2 a 3 metros.</li>
+        <li><svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="10" fill="#642A90"/><path d="M8 10a4 4 0 0 1 8 0v1h-8z" fill="#9a5fd0"/><rect x="10" y="12" width="4" height="6" fill="#9a5fd0"/></svg>Aumente o volume: vou te orientar <b>por voz</b>.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <label class="campo" for="altura">Sua altura (é a régua de todas as medidas)</label>
+      <div class="linha-altura"><input class="num" id="altura" type="number" inputmode="decimal" min="100" max="230" step="0.5" placeholder="175"> <span>cm</span></div>
+      <label class="campo" style="margin-top:14px">Câmera</label>
+      <div class="sel" id="selCamera">
+        <button data-cam="user" class="on">Frontal</button>
+        <button data-cam="environment">Traseira</button>
+      </div>
+      <div class="erro" id="erroInicio"></div>
+      <button class="btn pri" id="btnComecar"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 7h3l2-3h6l2 3h3v13H4z" fill="#fff"/><circle cx="12" cy="13" r="4" fill="#642A90"/></svg>Começar escaneamento</button>
+      <button class="btn sec" id="btnUltimo" style="display:none">Ver último resultado</button>
+    </div>
+  </div>
+</section>
+
+<!-- SCANNER -->
+<section class="tela" id="telaScanner">
+  <div id="palco" class="espelho"><video id="video" playsinline muted autoplay></video><canvas id="overlay"></canvas></div>
+  <div class="barra">
+    <button class="icbtn" id="btnCancelar" aria-label="Cancelar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
+    <div class="etapas" id="etapas"><i></i><i></i><i></i><i></i><i></i></div>
+    <button class="icbtn" id="btnVoz" aria-label="Voz"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z" fill="#fff"/><path id="ondaVoz" d="M15 8a5 5 0 0 1 0 8M17.5 5.5a8.5 8.5 0 0 1 0 13" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button>
+  </div>
+  <div class="rodape">
+    <div id="nomeEtapa">Enquadrar</div>
+    <div id="instrucao">Preparando…</div>
+    <div class="prog" id="prog"><b></b></div>
+  </div>
+  <div id="carregando"><div class="giro"></div><div id="txtCarregando">Abrindo a câmera…</div></div>
+</section>
+
+<!-- RESULTADO -->
+<section class="tela" id="telaResultado">
+  <header class="topo"><div class="logo">Anato<span>Scan</span></div><div class="ver" id="dataResultado"></div></header>
+  <div class="wrap">
+    <div class="card">
+      <label class="campo" for="alturaRes">Altura usada como régua — se estiver errada, corrija aqui e tudo se ajusta</label>
+      <div class="linha-altura"><input class="num" id="alturaRes" type="number" inputmode="decimal" min="100" max="230" step="0.5"> <span>cm</span></div>
+      <div class="erro" id="erroAltura"></div>
+    </div>
+    <div id="avisos"></div>
+    <div class="card"><div class="sils">
+      <figure><canvas id="silFrente"></canvas><figcaption>Frente</figcaption></figure>
+      <figure><canvas id="silLado"></canvas><figcaption>Lado</figcaption></figure>
+    </div></div>
+    <div class="secao">Circunferências</div>
+    <div class="info" style="font-size:13px;color:var(--suave);margin-top:4px">Para conferir, digite o valor da fita métrica em cada medida.</div>
+    <div id="listaCirc"></div>
+    <div class="secao">Comprimentos (entre articulações)</div>
+    <div id="listaComp"></div>
+    <button class="btn pri" id="btnExportar"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5" stroke="#fff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="4" y="18" width="16" height="3" rx="1" fill="#fff"/></svg>Exportar para o AnatoMotion</button>
+    <button class="btn sec" id="btnCopiar">Copiar medidas</button>
+    <button class="btn sec" id="btnNovo">Novo escaneamento</button>
+  </div>
+</section>
+
+<div id="toast"></div>
+<script src="medidas.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

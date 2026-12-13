@@ -1,0 +1,17 @@
+{
+  "name": "AnatoScan",
+  "short_name": "AnatoScan",
+  "description": "Escaneamento de medidas do corpo pela câmera, para o AnatoMotion",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#141018",
+  "theme_color": "#1a1420",
+  "lang": "pt-BR",
+  "icons": [
+    { "src": "icones/icone-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icones/icone-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icones/icone.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

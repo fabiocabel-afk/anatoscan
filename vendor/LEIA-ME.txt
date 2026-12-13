@@ -1,0 +1,2 @@
+vendor/pose: MediaPipe Pose (Google), pacote npm @mediapipe/pose 0.5.1675469404, licença Apache-2.0.
+Arquivos copiados sem alteração, para o app funcionar sem internet depois do primeiro uso.
