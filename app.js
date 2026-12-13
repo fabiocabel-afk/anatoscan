@@ -1,7 +1,7 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.0.1';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
@@ -272,21 +272,74 @@
     });
   }
 
-  async function iniciarCamera() {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Este navegador não libera a câmera. Abra pelo endereço https do app.');
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: cfg.camera, width: { ideal: 720 }, height: { ideal: 1280 } } });
-    } catch (e) {
-      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw new Error('A câmera foi bloqueada. Libere a permissão da câmera para este site e tente de novo.');
-      throw new Error('Não consegui abrir a câmera (' + (e && e.name || 'erro') + ').');
+  // Configurações tentadas, em ordem. Cada aparelho interpreta de um jeito:
+  // ficamos com a primeira que entregar imagem EM PÉ (mais alta que larga).
+  const CANDIDATOS_CAMERA = [
+    { aspectRatio: { ideal: 9 / 16 }, width: { ideal: 1080 }, height: { ideal: 1920 } },
+    { width: { ideal: 720 }, height: { ideal: 1280 } },
+    { width: { ideal: 1280 }, height: { ideal: 720 } },
+    { width: { ideal: 1440 }, height: { ideal: 1920 } },
+    {}
+  ];
+  const telaEmPe = () => window.innerHeight >= window.innerWidth;
+  function pararStream(s) { try { s.getTracks().forEach(tr => tr.stop()); } catch (e) { } }
+  // Mede o tamanho real da imagem (depois da rotação feita pelo aparelho).
+  function medirStream(s) {
+    return new Promise(ok => {
+      const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.srcObject = s;
+      let feito = false;
+      const fim = () => { if (feito) return; feito = true; const r = { w: v.videoWidth, h: v.videoHeight }; v.srcObject = null; ok(r); };
+      v.onloadeddata = () => setTimeout(fim, 150);
+      v.play().catch(() => { });
+      setTimeout(fim, 3000);
+    });
+  }
+  async function abrirStreamEmPe() {
+    const querEmPe = telaEmPe();
+    let reserva = null;
+    for (const c of CANDIDATOS_CAMERA) {
+      let s;
+      try { s = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: cfg.camera }, c) }); }
+      catch (e) {
+        if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
+        continue; // configuração não suportada: tenta a próxima
+      }
+      const d = await medirStream(s);
+      if (!querEmPe || d.h > d.w) { if (reserva) pararStream(reserva.s); return { s, w: d.w, h: d.h, emPe: d.h > d.w }; }
+      if (!reserva || d.h > reserva.h) { if (reserva) pararStream(reserva.s); reserva = { s, w: d.w, h: d.h, emPe: false }; }
+      else pararStream(s);
     }
-    const v = $('#video'); v.srcObject = stream;
-    await v.play().catch(() => { });
-    await new Promise(r => { if (v.videoWidth) r(); else v.onloadedmetadata = () => r(); });
-    $('#palco').classList.toggle('espelho', cfg.camera === 'user');
-    H = PROC_ALTURA; W = Math.round(PROC_ALTURA * v.videoWidth / v.videoHeight);
+    if (!reserva) throw new Error('camera');
+    return reserva;
+  }
+
+  function ajustarProcessamento() {
+    const v = $('#video');
+    if (!v.videoWidth || !v.videoHeight) return;
+    const nW = Math.round(PROC_ALTURA * v.videoWidth / v.videoHeight);
+    if (procCanvas && nW === W && H === PROC_ALTURA) return;
+    H = PROC_ALTURA; W = nW;
     procCanvas = document.createElement('canvas'); procCanvas.width = W; procCanvas.height = H;
     procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+    $('#infoCam').textContent = 'Câmera ' + v.videoWidth + '×' + v.videoHeight + (v.videoHeight > v.videoWidth ? ' (em pé)' : ' (deitada)');
+  }
+
+  async function iniciarCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Este navegador não libera a câmera. Abra pelo endereço https do app.');
+    let r;
+    try { r = await abrirStreamEmPe(); }
+    catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw new Error('A câmera foi bloqueada. Libere a permissão da câmera para este site e tente de novo.');
+      throw new Error('Não consegui abrir a câmera.');
+    }
+    stream = r.s;
+    const v = $('#video'); v.srcObject = stream;
+    await v.play().catch(() => { });
+    await new Promise(ok => { if (v.videoWidth) ok(); else v.onloadedmetadata = () => ok(); });
+    $('#palco').classList.toggle('espelho', cfg.camera === 'user');
+    v.onresize = ajustarProcessamento; // se o aparelho girar a imagem depois
+    procCanvas = null; ajustarProcessamento();
+    $('#avisoCam').style.display = (telaEmPe() && !(v.videoHeight > v.videoWidth)) ? '' : 'none';
   }
 
   async function iniciarDetector() {
@@ -331,7 +384,10 @@
   async function comecar() {
     const alt = parseFloat(String($('#altura').value).replace(',', '.'));
     if (!(alt >= 100 && alt <= 230)) { $('#erroInicio').textContent = 'Informe sua altura em centímetros (entre 100 e 230).'; return; }
+    const toque = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+    if (toque && !telaEmPe()) { $('#erroInicio').textContent = 'Coloque o celular em pé (na vertical) para começar.'; return; }
     $('#erroInicio').textContent = '';
+    try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('portrait').catch(() => { }); } catch (e) { }
     cfg.alturaCm = alt;
     if (!gravarJSON(LS_CFG, cfg)) toast('Atenção: não consegui salvar suas configurações neste aparelho.', true);
     try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { }

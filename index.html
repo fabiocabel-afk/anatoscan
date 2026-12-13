@@ -58,6 +58,8 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
 .prog{height:8px;background:#ffffff25;border-radius:4px;margin-top:12px;overflow:hidden;opacity:0;transition:opacity .2s}
 .prog.vis{opacity:1}
 .prog b{display:block;height:100%;width:0;background:var(--verde);transition:width .15s}
+#infoCam{font-size:11px;color:#ffffff80;margin-top:8px}
+#avisoCam{font-size:13px;color:#ffd39a;margin-top:8px}
 #carregando{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#000c;font-size:16px;text-align:center;padding:24px}
 .giro{width:46px;height:46px;border:4px solid #ffffff30;border-top-color:var(--roxo-claro);border-radius:50%;animation:g 1s linear infinite}
 @keyframes g{to{transform:rotate(360deg)}}
@@ -129,6 +131,8 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
     <div id="nomeEtapa">Enquadrar</div>
     <div id="instrucao">Preparando…</div>
     <div class="prog" id="prog"><b></b></div>
+    <div id="avisoCam" style="display:none">Este aparelho só entregou a imagem deitada: vai ser preciso ficar mais longe.</div>
+    <div id="infoCam"></div>
   </div>
   <div id="carregando"><div class="giro"></div><div id="txtCarregando">Abrindo a câmera…</div></div>
 </section>
