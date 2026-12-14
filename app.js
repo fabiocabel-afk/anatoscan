@@ -1,11 +1,13 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas, histórico e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.3.0';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
   const N_CAPTURAS = 12;          // quadros parados usados em cada captura
+  const N_PESCOCO = 8;            // captura rápida do pescoço (cabeça para cima)
+  const PESCOCO_MAX_MS = 15000;   // se não conseguir ver o pescoço em 15 s, segue sem ele
   const FOLGA_MIN_CM = 5;         // distância mínima braço–corpo, de frente (cotovelo, antebraço, punho)
   const FOLGA_AXILA_CM = 2;       // perto da axila o braço também não pode encostar
   const CONTAGEM_MS = MODO_TESTE ? 1500 : 10000; // tempo para ir até o lugar depois de tocar em "Pronto"
@@ -179,20 +181,21 @@
 
   // ---------- etapas ----------
   // frente → girar1 → bracos2 → lado1 (tronco) → umBraco1 → girar2 → umBraco2 → pronto
-  const BARRA = { preparar: 0, contagem: 0, enquadrar: 0, posicao: 1, frente: 1, girar1: 2, bracos2: 2, lado1: 2, umBraco1: 3, girar2: 4, umBraco2: 4, pronto: 5 };
-  const NOMES = { preparar: 'Preparar o local', contagem: 'Vá para o seu lugar', enquadrar: 'Enquadrar', posicao: 'De frente', frente: 'De frente', girar1: 'Girar', bracos2: 'De lado', lado1: 'De lado',
+  const BARRA = { preparar: 0, contagem: 0, enquadrar: 0, posicao: 1, frente: 1, pescocoFrente: 1, girar1: 2, pescocoLado: 2, bracos2: 2, lado1: 2, umBraco1: 3, girar2: 4, umBraco2: 4, pronto: 5 };
+  const NOMES = { preparar: 'Preparar o local', contagem: 'Vá para o seu lugar', enquadrar: 'Enquadrar', posicao: 'De frente', frente: 'De frente', pescocoFrente: 'Pescoço', pescocoLado: 'Pescoço', girar1: 'Girar', bracos2: 'De lado', lado1: 'De lado',
     umBraco1: 'Braço 1', girar2: 'Outro lado', umBraco2: 'Braço 2', pronto: 'Pronto' };
-  const CAPTURA = { frente: 1, lado1: 1, umBraco1: 1, umBraco2: 1 };
+  const CAPTURA = { frente: 1, pescocoFrente: 1, lado1: 1, pescocoLado: 1, umBraco1: 1, umBraco2: 1 };
   const nomeLado = l => (l === 'dir' ? 'direito' : 'esquerdo');
+  const nomeLadoF = l => (l === 'dir' ? 'direita' : 'esquerda'); // para palavras femininas (mão)
   const outro = l => (l === 'dir' ? 'esq' : 'dir');
   const sufixo = l => (l === 'dir' ? '_R' : '_L');
   let S = null;
   function novoEstado() {
     return { estado: 'preparar', contagemFim: null, inclinacoes: [], enqOk: false, falhas: 0, capt: [], paradoDesde: null, anterior: null,
-      frente: null, lado: null, bracos: {}, razaoFrente: null, perto1: null, imgFrente: null, imgLado: null };
+      frente: null, lado: null, bracos: {}, pescoco: {}, razaoFrente: null, perto1: null, imgFrente: null, imgLado: null };
   }
   function irPara(estado) {
-    S.estado = estado; S.capt = []; S.paradoDesde = null; S.falhas = 0;
+    S.estado = estado; S.capt = []; S.paradoDesde = null; S.falhas = 0; S.etapaDesde = null;
     const e = BARRA[estado];
     document.querySelectorAll('#etapas i').forEach((el, i) => { el.className = i < e ? 'feito' : i === e ? 'atual' : ''; });
     $('#nomeEtapa').textContent = NOMES[estado];
@@ -269,10 +272,28 @@
         : 'Afaste o braço ' + nomeLado(l) + ' do corpo.' + quanto;
       return { ok: false, chave: 'folga_' + piores.join(''), msg };
     }
+    for (const l of ['dir', 'esq']) {
+      const mi = M.maoInteira(m, P, sufixo(l));
+      if (!mi.ok) return { ok: false, chave: 'mao_' + l + '_' + mi.motivo, msg: msgMao(l, mi.motivo) };
+    }
     const pes = M.dist(P.AN_L, P.AN_R) / Math.max(M.dist(P.HIP_L, P.HIP_R), 1);
     if (pes < 1.5) return { ok: false, chave: 'abrirPes', msg: 'Afaste mais os pés, um pouco além da largura dos ombros, sem as coxas se tocarem.' };
     if (pes > 2.8) return { ok: false, chave: 'fecharPes', msg: 'Aproxime um pouco os pés.' };
     return { ok: true, razao };
+  }
+  function msgMao(l, motivo) {
+    if (motivo === 'borda') return 'Sua mão ' + nomeLadoF(l) + ' está saindo da imagem. Afaste-se um pouco ou vá mais para o meio.';
+    if (motivo === 'invisivel') return 'Não estou vendo sua mão ' + nomeLadoF(l) + '. Deixe as mãos à mostra, longe do corpo.';
+    return 'Sua mão ' + nomeLadoF(l) + ' parece cortada por algo na frente, como uma porta ou um móvel. Procure um lugar com mais espaço.';
+  }
+  // De lado: confere as mãos dos braços esticados (o braço escondido atrás do corpo não entra)
+  function maosDeLado(m, P, T) {
+    for (const sf of ['_L', '_R']) {
+      if (!M.estaLevantado(P, sf, T) || P['WR' + sf].v < 0.75) continue;
+      const mi = M.maoInteira(m, P, sf);
+      if (!mi.ok) return mi.motivo === 'borda' ? ['mao', MSG_MAO] : ['maoCortada', 'Sua mão parece cortada por algo na frente, como uma porta ou um móvel. Procure um lugar com mais espaço.'];
+    }
+    return null;
   }
   function mostrarFolgas(cm) {
     for (const l of ['dir', 'esq']) {
@@ -286,15 +307,7 @@
   // De lado: perfil + braços.
   const deLado = (P, T) => M.dist(P.SH_L, P.SH_R) / T < (S.razaoFrente || 0.7) * 0.35;
   const caido = (P, suf, T) => P['WR' + suf].y > (P.SH_L.y + P.SH_R.y) / 2 + 0.5 * T;
-  function maoNaImagem(m, P, T) {
-    for (const s of ['_L', '_R']) {
-      if (!M.estaLevantado(P, s, T)) continue;
-      const EL = P['EL' + s], WR = P['WR' + s];
-      const mx = WR.x + (WR.x - EL.x) * 0.35;
-      if (mx < 0.01 * m.w || mx > 0.99 * m.w) return false;
-    }
-    return true;
-  }
+
   // braço esticado mas abaixo da altura do ombro (ficaria na frente do peito)
   const abaixoDoOmbro = (P, suf, T) => P['WR' + suf].y > P['SH' + suf].y + 0.12 * T;
   const MSG_ALTURA = 'Levante um pouco mais os braços, até a altura dos ombros.';
@@ -345,8 +358,25 @@
       S.frente = M.agregar(S.capt);
       S.razaoFrente = S.frente && S.frente.razaoOmbros;
       S.imgFrente = { mask: mask.slice(), W, H };
-      bipe(880, 0.2); irPara('girar1');
-      return Instr.definir('girar1', 'Frente pronta! Agora gire para a sua esquerda, até ficar de lado para mim.', t, true);
+      bipe(880, 0.2); irPara('pescocoFrente');
+      return Instr.definir('pescocoFrente', 'Frente pronta! Agora, sem mexer o corpo, olhe para cima, para o teto.', t, true);
+    }
+    // Pescoço: cabeça para cima (a barba e o queixo saem da frente do pescoço). Régua: ombro → tornozelo.
+    if (e === 'pescocoFrente' || e === 'pescocoLado') {
+      const vista = e === 'pescocoFrente' ? 'frente' : 'lado';
+      if (S.etapaDesde == null) S.etapaDesde = t;
+      const seguir = () => {
+        if (e === 'pescocoFrente') { irPara('girar1'); return Instr.definir('girar1', 'Pode olhar para frente. Agora gire para a sua esquerda, até ficar de lado para mim.', t, true); }
+        irPara('umBraco1');
+        return Instr.definir('umBraco1', 'Pode olhar para frente. Agora levante apenas o braço ' + nomeLado(S.perto1) + ' para frente, na altura do ombro, com o polegar para cima.', t, true);
+      };
+      if (t - S.etapaDesde > PESCOCO_MAX_MS) { S.pescoco[vista] = null; return seguir(); }
+      const Tn = Math.abs((P.HIP_L.y + P.HIP_R.y) / 2 - (P.SH_L.y + P.SH_R.y) / 2) || 1;
+      if (!M.olhandoParaCima(P, Tn)) { if (S.capt.length) { S.capt = []; progresso(0); } return Instr.definir('olheCima_' + vista, e === 'pescocoFrente' ? 'Olhe para cima, para o teto, sem mexer o corpo.' : 'Abaixe os braços e olhe para cima, para o teto.', t); }
+      if (!capturar(m, lm, mov, t, () => M.pescocoCabecaParaCima(m, lm, vista), N_PESCOCO)) return;
+      S.pescoco[vista] = M.mediana(S.capt.map(a => a.w));
+      bipe(760, 0.12);
+      return seguir();
     }
     if (!enq.ok) { if (CAPTURA[e]) { S.capt = []; progresso(0); } return Instr.definir(enq.chave, enq.msg, t); }
     const T = enq.T, lp = M.ladoPerto(P, T);
@@ -363,14 +393,14 @@
       else if (!M.estaLevantado(P, perto, T) && !M.estaLevantado(P, longe, T)) erro = ['bracosFrente', 'Estique os dois braços para frente, na altura dos ombros.'];
       else if (caido(P, longe, T) && P['WR' + longe].v >= 0.75) erro = ['outroBraco', 'Levante também o braço ' + nomeLado(outro(S.perto1)) + ' para frente.'];
       else if (abaixoDoOmbro(P, M.estaLevantado(P, perto, T) ? perto : longe, T)) erro = ['bracosAltura', MSG_ALTURA];
-      else if (!maoNaImagem(m, P, T)) erro = ['mao', MSG_MAO];
+      else erro = maosDeLado(m, P, T);
       if (erro) { if (e === 'lado1') irPara('bracos2'); return Instr.definir(erro[0], erro[1], t); }
       if (e === 'bracos2') { irPara('lado1'); return Instr.definir('paradoLado', 'Muito bem. Fique parado assim.', t, true); }
       if (!capturar(m, lm, mov, t, () => M.analisar(m, lm, 'lado'))) return;
       S.lado = M.agregar(S.capt);
       S.imgLado = { mask: mask.slice(), W, H };
-      bipe(880, 0.2); irPara('umBraco1');
-      return Instr.definir('umBraco1', 'Agora abaixe o braço ' + nomeLado(outro(S.perto1)) + ' e deixe apenas o ' + nomeLado(S.perto1) + ' esticado para frente, com as costas da mão para mim.', t, true);
+      bipe(880, 0.2); irPara('pescocoLado');
+      return Instr.definir('pescocoLado', 'Muito bem. Agora abaixe os braços e olhe para cima, para o teto.', t, true);
     }
     if (e === 'umBraco1' || e === 'umBraco2') {
       const alvo = e === 'umBraco1' ? S.perto1 : outro(S.perto1);
@@ -381,7 +411,8 @@
       // o braço do outro lado fica escondido atrás do corpo: só reclama dele no 1º braço e se estiver bem visível
       else if (e === 'umBraco1' && M.estaLevantado(P, longe, T) && P['WR' + longe].v >= 0.75) erro = ['abaixe_' + alvo, 'Abaixe o braço ' + nomeLado(outro(alvo)) + ' e deixe apenas o ' + nomeLado(alvo) + ' esticado.'];
       else if (abaixoDoOmbro(P, M.estaLevantado(P, perto, T) ? perto : longe, T)) erro = ['bracoAltura', 'Levante um pouco mais o braço, até a altura do ombro.'];
-      else if (!maoNaImagem(m, P, T)) erro = ['mao', MSG_MAO];
+      else if (M.polegarParaCima(P, M.estaLevantado(P, perto, T) ? perto : longe, T) === false) erro = ['polegar', 'Vire a mão de lado, com o polegar para cima.'];
+      else erro = maosDeLado(m, P, T);
       if (erro) { if (S.capt.length) { S.capt = []; progresso(0); } return Instr.definir(erro[0], erro[1], t); }
       if (!capturar(m, lm, mov, t, () => M.analisar(m, lm, 'braco'))) return;
       const ag = M.agregar(S.capt);
@@ -400,12 +431,13 @@
       const alvo = outro(S.perto1);
       if (!deLado(P, T) || lp !== alvo) return Instr.definir('girar2', 'Vire para o outro lado, até ficar com o lado ' + nomeLado(alvo) + ' para mim.', t);
       irPara('umBraco2');
-      return Instr.definir('umBraco2', 'Agora levante apenas o braço ' + nomeLado(alvo) + ' para frente, na altura do ombro, com as costas da mão para mim.', t, true);
+      return Instr.definir('umBraco2', 'Agora levante apenas o braço ' + nomeLado(alvo) + ' para frente, na altura do ombro, com o polegar para cima.', t, true);
     }
   }
 
   // Junta quadros só enquanto a pessoa está parada. Retorna true quando completou.
-  function capturar(m, lm, mov, t, analisar) {
+  function capturar(m, lm, mov, t, analisar, n) {
+    n = n || N_CAPTURAS;
     if (mov > 0.02) {
       if (S.capt.length) { S.capt = []; progresso(0); }
       S.paradoDesde = null;
@@ -417,8 +449,8 @@
     const a = analisar();
     if (a.ok) { S.capt.push(a); S.falhas = 0; }
     else if (++S.falhas >= 8) Instr.definir('fundo', 'Não estou conseguindo separar seu corpo do fundo. Tente um fundo mais liso, com mais luz, e roupa de cor diferente da parede.', t);
-    progresso(S.capt.length / N_CAPTURAS);
-    return S.capt.length >= N_CAPTURAS;
+    progresso(S.capt.length / n);
+    return S.capt.length >= n;
   }
 
   // ---------- desenho ----------
@@ -679,7 +711,7 @@
   async function concluir() {
     pararCamera();
     const rec = { id: novoId(), data: new Date().toISOString(), alturaCm: cfg.alturaCm, versao: APP_VERSION,
-      frente: S.frente, lado: S.lado, bracos: S.bracos,
+      frente: S.frente, lado: S.lado, bracos: S.bracos, pescoco: S.pescoco,
       inclinacao: S.inclinacoes.length ? S.inclinacoes.slice().sort((a, b) => a - b)[S.inclinacoes.length >> 1] : (S.inclinacaoInicial != null ? S.inclinacaoInicial : null), imgFrente: await silhuetaBlob(S.imgFrente), imgLado: await silhuetaBlob(S.imgLado) };
     atual = rec;
     try { await Hist.salvar(rec); }
@@ -706,7 +738,7 @@
     peitoCoberto: 'Na foto de lado, os braços ficaram na frente do peito e não deu para medir o peito. No próximo, estique os braços na altura dos ombros.'
   };
   const fmt = v => (v == null ? '—' : String(v).replace('.', ','));
-  const calcular = rec => M.calcular(rec.frente, rec.lado, rec.alturaCm, cfg.calibracao, { bracos: rec.bracos || {} });
+  const calcular = rec => M.calcular(rec.frente, rec.lado, rec.alturaCm, cfg.calibracao, { bracos: rec.bracos || {}, pescoco: rec.pescoco || {} });
 
   function mostrarResultado(modo) {
     if (!atual || !atual.frente) return;
@@ -836,7 +868,11 @@
         texto: vista === 'frente' ? NOME_T[nome] + ' ' + fmt(c && c.cm) : NOME_T[nome] + ' · prof. ' + fmt(c && c.profundidade) });
     }
     if (D.pescocoIdx != null && D.linhas[D.pescocoIdx] && circ.pescoco && circ.pescoco.cm != null) {
-      const L = D.linhas[D.pescocoIdx]; linhas.push({ a: { x: L[0], y: L[2] }, b: { x: L[1], y: L[2] }, cor: '#99CC33', tronco: true, texto: 'Pescoço ' + fmt(circ.pescoco.cm) });
+      const L = D.linhas[D.pescocoIdx], cima = /cima/.test(circ.pescoco.metodo || '');
+      const meioL = (L[0] + L[1]) / 2;
+      // medido com a cabeça para cima: na foto normal não há linha (a barba cobre), só o valor
+      linhas.push({ a: { x: cima ? meioL : L[0], y: L[2] }, b: { x: cima ? meioL : L[1], y: L[2] }, cor: '#99CC33', tronco: true,
+        texto: vista === 'frente' ? 'Pescoço ' + fmt(circ.pescoco.cm) : 'Pescoço · prof. ' + fmt(circ.pescoco.profundidade) });
     }
     for (const k in D.membros) {
       const p = D.membros[k]; if (!p || !p.a) continue;

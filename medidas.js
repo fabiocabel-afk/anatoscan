@@ -8,7 +8,8 @@
   'use strict';
 
   const L = {
-    NOSE: 0, MOUTH_L: 9, MOUTH_R: 10,
+    NOSE: 0, EAR_L: 7, EAR_R: 8, MOUTH_L: 9, MOUTH_R: 10,
+    PINKY_L: 17, PINKY_R: 18, INDEX_L: 19, INDEX_R: 20, THUMB_L: 21, THUMB_R: 22,
     SH_L: 11, SH_R: 12, EL_L: 13, EL_R: 14, WR_L: 15, WR_R: 16,
     HIP_L: 23, HIP_R: 24, KN_L: 25, KN_R: 26, AN_L: 27, AN_R: 28,
     HEEL_L: 29, HEEL_R: 30, FT_L: 31, FT_R: 32
@@ -114,6 +115,58 @@
       r.b = { x: r.p.x - r.nx * fora, y: r.p.y - r.ny * fora };
     }
     return r;
+  }
+
+  // Régua que não muda quando a pessoa olha para cima: distância ombro → tornozelo (px).
+  function reguaOmbroTornozelo(P, vista) {
+    const d = s => dist(P['SH' + s], P['AN' + s]);
+    if (vista === 'frente') return (d('_L') + d('_R')) / 2;
+    const vis = s => P['SH' + s].v + P['AN' + s].v;
+    return d(vis('_L') >= vis('_R') ? '_L' : '_R');
+  }
+
+  /* Pescoço com a CABEÇA PARA CIMA (a barba/queixo saem da frente do pescoço).
+     Procura a parte mais estreita entre os ombros e a cabeça. Valor em "réguas ombro→tornozelo". */
+  function olhandoParaCima(P, T) {
+    const orelhas = [P.EAR_L, P.EAR_R].filter(e => e.v >= 0.5);
+    if (!orelhas.length || P.NOSE.v < 0.5) return false;
+    const ey = orelhas.reduce((a, e) => a + e.y, 0) / orelhas.length;
+    return P.NOSE.y < ey - 0.02 * T;
+  }
+  function pescocoCabecaParaCima(m, lm, vista) {
+    const P = pontos(lm, m.w, m.h);
+    const sh = meio(P.SH_L, P.SH_R), hp = meio(P.HIP_L, P.HIP_R), T = hp.y - sh.y;
+    if (T < 10) return { ok: false, motivo: 'tronco' };
+    if (!olhandoParaCima(P, T)) return { ok: false, motivo: 'cabecaReta' };
+    const regua = reguaOmbroTornozelo(P, vista);
+    let melhor = null;
+    for (let y = sh.y - 0.05 * T; y >= sh.y - 0.45 * T; y -= 1) {
+      const r = trecho(m, y, sh.x);
+      if (!r) continue;
+      if (!melhor || r.w < melhor.w) melhor = r;
+    }
+    if (!melhor) return { ok: false, motivo: 'semPescoco' };
+    return { ok: true, w: melhor.w / regua, linha: [melhor.x0, melhor.x1, melhor.y] };
+  }
+
+  /* Mãos inteiras na imagem: pontos da mão dentro da imagem e a silhueta continua além do punho
+     por um comprimento de mão (se uma porta ou móvel cortar a mão, a silhueta termina antes). */
+  function maoInteira(m, P, suf) {
+    const EL = P['EL' + suf], WR = P['WR' + suf], IX = P['INDEX' + suf], PK = P['PINKY' + suf];
+    if (WR.v < 0.5) return { ok: false, motivo: 'invisivel' };
+    const borda = 0.015;
+    for (const p of [WR, IX, PK]) if (p.v >= 0.5 && (p.x < borda * m.w || p.x > (1 - borda) * m.w || p.y < borda * m.h || p.y > (1 - borda) * m.h)) return { ok: false, motivo: 'borda' };
+    const ante = dist(EL, WR) || 1;
+    const dx = (WR.x - EL.x) / ante, dy = (WR.y - EL.y) / ante;
+    if (!m.em(WR.x, WR.y)) return { ok: false, motivo: 'cortada' };
+    let u = 0; while (u < ante && m.em(WR.x + dx * (u + 1), WR.y + dy * (u + 1))) u += 1;
+    return u >= 0.45 * ante ? { ok: true, compr: u / ante } : { ok: false, motivo: 'cortada', compr: u / ante };
+  }
+  // Com o braço esticado para frente e a mão de lado: polegar acima do mindinho.
+  function polegarParaCima(P, suf, T) {
+    const TH = P['THUMB' + suf], PK = P['PINKY' + suf];
+    if (TH.v < 0.5 || PK.v < 0.5) return null; // não dá para saber: não reclama
+    return TH.y < PK.y - 0.03 * T;
   }
 
   // Para que lado a pessoa está virada (imagem sem espelho): nariz à direita do ombro → lado DIREITO
@@ -243,7 +296,7 @@
     const avisos = [];
 
     const centroX = f => f <= 0 ? sh.x : f >= 1 ? hp.x : sh.x + (hp.x - sh.x) * f;
-    const esc = { tronco: T / H };
+    const esc = { tronco: T / H, refSA: reguaOmbroTornozelo(P, vista) / H };
     const membros = {};
     const n = v => (v ? v.w / H : null);
     const bordasBraco = []; // limites que o tronco não pode passar (braço encostado)
@@ -470,7 +523,13 @@
     tronco('quadril', 0.80, fimQuadril, 'max');
 
     const fe = frente.esc, le = lado ? lado.esc : {};
-    if (fe.pescoco != null && le.pescoco != null) {
+    const pc = extra.pescoco || {};
+    if (pc.frente != null && fe.refSA) {
+      const w = pc.frente * fe.refSA;
+      let d = pc.lado != null && le.refSA ? pc.lado * le.refSA : w * 1.05;
+      d = Math.min(Math.max(d, w * 0.8), w * 1.3);
+      circ.pescoco = { cm: r1(elipse(w, d) * k), largura: r1(w * k), profundidade: r1(d * k), metodo: pc.lado != null ? 'cabeça para cima' : 'cabeça para cima (só de frente)' };
+    } else if (fe.pescoco != null && le.pescoco != null) {
       // pescoço: a profundidade costuma ser parecida com a largura; limita para não pegar queixo/nuca
       const d = Math.min(Math.max(le.pescoco, fe.pescoco * 0.8), fe.pescoco * 1.3);
       circ.pescoco = { cm: r1(elipse(fe.pescoco, d) * k), largura: r1(fe.pescoco * k), profundidade: r1(d * k), metodo: 'frente+lado' };
@@ -542,6 +601,7 @@
   }
 
   const api = { L, GRADE, NG, idxDe, fDe, Mascara, pontos, trecho, perpendicular, faixa, limitesVerticais, folgaBracos, ladoPerto, estaLevantado, bracoLevantado,
+    maoInteira, polegarParaCima, olhandoParaCima, pescocoCabecaParaCima, reguaOmbroTornozelo,
     anguloBraco, analisar, agregar, calcular, elipse, mediana, dist, meio };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Medidas = api;
