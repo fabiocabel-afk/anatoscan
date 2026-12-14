@@ -40,13 +40,23 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
 .btn.pri{background:var(--roxo)}
 .btn.pri:active{background:var(--roxo-escuro)}
 .btn.sec{background:var(--card2);border:1px solid var(--borda)}
+#preparo{margin-top:8px}
+#nivel span{display:inline-block;padding:6px 12px;border-radius:10px;font-weight:800;font-size:14px;background:#ffffff18}
+#nivel span.bom{background:#99CC3333;color:#d6f0a6}
+#nivel span.medio{background:#FF990133;color:#ffd39a}
+#nivel span.ruim{background:#EC357D33;color:#ffb3cf}
+.dicasPrep{margin:10px 0 0 18px;font-size:14px;line-height:1.45;color:#e8e0f0}
+.dicasPrep li{margin-top:4px}
+#guias{position:absolute;inset:0;pointer-events:none;display:none}
+#guias div{position:absolute;left:6%;right:6%;border-top:2px dashed #99CC33cc}
+#guias span{position:absolute;right:0;top:-22px;font-size:12px;font-weight:700;color:#d6f0a6;background:#0008;padding:2px 8px;border-radius:8px}
 #folgas{display:flex;gap:10px;margin-top:10px}
 #folgas span{flex:1;text-align:center;padding:8px 6px;border-radius:10px;font-weight:800;font-size:15px;background:#ffffff18}
 #folgas span.bom{background:#99CC3333;color:#d6f0a6}
 #folgas span.ruim{background:#EC357D33;color:#ffb3cf}
 .btn.perigo{background:#3a1424;border:1px solid #EC357D66;color:#ffb3cf}
 .hist{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--borda);border-radius:14px;padding:12px;margin-top:10px;cursor:pointer}
-.hist img{width:54px;height:96px;object-fit:contain;background:#1b1522;border-radius:8px;flex:0 0 54px}
+.hist .mini{width:64px;height:110px;object-fit:contain;background:#1b1522;border-radius:8px;flex:0 0 64px}
 .hist .t1{font-weight:700;font-size:15px}
 .hist .t2{font-size:13px;color:var(--suave);margin-top:4px;line-height:1.45}
 .vazio{color:var(--suave);font-size:14px;text-align:center;padding:30px 10px}
@@ -54,8 +64,15 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
 #visor{position:fixed;inset:0;background:#0d0a10;z-index:30;display:flex;flex-direction:column}
 .visorBarra{display:flex;align-items:center;justify-content:space-between;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;font-weight:700}
 .visorBarra div{display:flex;gap:8px}
-#visorArea{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;text-align:center}
-#visorCanvas{height:100%;width:auto;display:inline-block}
+#visorArea{flex:1;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+#visorArea::-webkit-scrollbar{display:none}
+.slide{flex:0 0 100%;height:100%;scroll-snap-align:center;overflow:auto;display:flex;align-items:safe center;justify-content:safe center;padding:0 6px}
+.slide canvas{max-width:100%;max-height:100%;width:auto;height:auto;display:block}
+.slide.zoom{align-items:flex-start;justify-content:flex-start}
+#visorPontos{display:flex;justify-content:center;align-items:center;gap:8px;padding:8px 0 0}
+#visorPontos i{width:9px;height:9px;border-radius:50%;background:#ffffff40}
+#visorPontos i.on{background:var(--roxo-claro)}
+#visorPontos span{font-size:12px;color:var(--suave);margin-left:8px}
 .visorBarra .icbtn{background:var(--roxo)}
 .visorRodape{padding:10px 16px calc(env(safe-area-inset-bottom) + 14px)}
 .visorRodape .btn{margin-top:0}
@@ -94,7 +111,7 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
 /* resultado */
 .sils{display:flex;gap:10px}
 .sils figure{flex:1;background:var(--card2);border-radius:12px;padding:8px;text-align:center}
-.sils canvas{width:100%;height:auto;display:block}
+.sils canvas{width:100%;height:300px;object-fit:contain;display:block}
 .sils figcaption{font-size:12px;color:var(--suave);margin-top:4px}
 .med{background:var(--card);border:1px solid var(--borda);border-radius:14px;padding:14px 16px;margin-top:10px}
 .med .l1{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
@@ -154,7 +171,7 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
 
 <!-- SCANNER -->
 <section class="tela" id="telaScanner">
-  <div id="palco" class="espelho"><video id="video" playsinline muted autoplay></video><canvas id="quadro"></canvas><canvas id="overlay"></canvas></div>
+  <div id="palco" class="espelho"><video id="video" playsinline muted autoplay></video><canvas id="quadro"></canvas><canvas id="overlay"></canvas><div id="guias"><div style="top:4%"><span>topo da cabeça abaixo desta linha</span></div><div style="top:94%"><span>pés acima desta linha</span></div></div></div>
   <div class="barra">
     <button class="icbtn" id="btnCancelar" aria-label="Cancelar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
     <div class="etapas" id="etapas"><i></i><i></i><i></i><i></i><i></i></div>
@@ -163,6 +180,15 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
   <div class="rodape">
     <div id="nomeEtapa">Enquadrar</div>
     <div id="instrucao">Preparando…</div>
+    <div id="preparo" style="display:none">
+      <div id="nivel"><span id="nivelTxt">Nível: medindo…</span></div>
+      <ul class="dicasPrep">
+        <li>Confira se o <b>chão aparece</b> na parte de baixo da tela: seus pés vão precisar aparecer.</li>
+        <li>Tire do caminho objetos entre você e o celular.</li>
+        <li>Deixe o celular <b>reto</b> (sem inclinar), de preferência apoiado na altura do quadril.</li>
+      </ul>
+      <button class="btn pri" id="btnProntoPrep">Pronto, começar</button>
+    </div>
     <div id="folgas" style="display:none"><span id="folgaDir"></span><span id="folgaEsq"></span></div>
     <div class="prog" id="prog"><b></b></div>
     <div id="avisoCam" style="display:none">Este aparelho só entregou a imagem deitada: vai ser preciso ficar mais longe.</div>
@@ -219,7 +245,12 @@ input.num:focus{outline:2px solid var(--roxo-claro);border-color:transparent}
     <button class="icbtn" id="zoomMais" aria-label="Aumentar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
     <button class="icbtn" id="visorFechar" aria-label="Fechar"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></button>
   </div></div>
-  <div id="visorArea"><canvas id="visorCanvas"></canvas></div>
+  <div id="visorArea">
+    <div class="slide"><canvas id="vsFrente"></canvas></div>
+    <div class="slide"><canvas id="vsLado"></canvas></div>
+    <div class="slide"><canvas id="vsJuntas"></canvas></div>
+  </div>
+  <div id="visorPontos"><i class="on"></i><i></i><i></i><span>arraste para o lado</span></div>
   <div class="visorRodape"><button class="btn pri" id="visorFechar2">Fechar</button></div>
 </div>
 

@@ -172,6 +172,15 @@
         menor = Math.min(menor, Math.max(0, vao));
       }
       res[lado] = menor === Infinity ? null : menor;
+      // perto da axila (70% do caminho ombro→cotovelo): o braço não pode encostar
+      const SH = P['SH' + s], ax = interp(SH, EL, 0.7), fa = (ax.y - sh.y) / T;
+      let vAx = null;
+      if (fa > 0.05 && fa < 1.2) {
+        const tr = trecho(m, ax.y, centroX(fa));
+        if (tr && ax.x >= tr.x0 - 1 && ax.x <= tr.x1 + 1) vAx = 0;
+        else if (tr) { const ar = trecho(m, ax.y, ax.x); if (ar) vAx = Math.max(0, ax.x > tr.x1 ? ar.x0 - tr.x1 - 1 : tr.x0 - ar.x1 - 1); }
+      }
+      res['axila_' + lado] = vAx;
     }
     return res;
   }
@@ -309,18 +318,67 @@
       return [limE, limD];
     }
 
+    // De lado com braço esticado para frente: onde o braço passa encostado no tronco,
+    // a linha é descartada e preenchida pelas linhas de cima e de baixo (interpolação).
+    const bracosFrente = [];
+    if (vista === 'lado') {
+      for (const sf of ['_L', '_R']) {
+        // braço para frente (mesmo que abaixo do ombro): punho longe na horizontal e acima do quadril
+        const dxw = Math.abs(P['WR' + sf].x - P['SH' + sf].x), dyw = P['WR' + sf].y - P['SH' + sf].y;
+        if (!(dxw > 0.5 * T && dyw < 0.6 * T)) continue;
+        const SH = P['SH' + sf], EL = P['EL' + sf], WR = P['WR' + sf];
+        const br = livreEmCima(m, SH, EL, 0.5), ab = livreEmCima(m, EL, WR, 0.3);
+        const hU = (br ? br.w / 2 : 0.1 * T) * 1.15, hF = (ab ? ab.w / 2 : 0.08 * T) * 1.15;
+        const MAO = { x: WR.x + (WR.x - EL.x) * 0.35, y: WR.y + (WR.y - EL.y) * 0.35 };
+        bracosFrente.push({ fwd: Math.sign(WR.x - SH.x) || 1, segs: [[SH, EL, hU], [EL, WR, hF], [WR, MAO, hF]] });
+      }
+    }
+    function bracoNaLinha(y, bf) { // intervalo [x0,x1] ocupado pelo braço na linha y
+      let x0 = Infinity, x1 = -Infinity;
+      for (const [A, B, h] of bf.segs) {
+        const dx = B.x - A.x, dy = B.y - A.y, L2 = dx * dx + dy * dy || 1;
+        const xa = Math.min(A.x, B.x) - h, xb = Math.max(A.x, B.x) + h;
+        for (let x = xa; x <= xb; x += 1) {
+          let u = ((x - A.x) * dx + (y - A.y) * dy) / L2; u = Math.max(0, Math.min(1, u));
+          if (Math.hypot(x - (A.x + dx * u), y - (A.y + dy * u)) <= h) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
+        }
+      }
+      return x0 <= x1 ? [x0, x1] : null;
+    }
+
     const perfil = new Array(NG).fill(null);
     const linhas = new Array(NG).fill(null);
+    const contaminado = new Array(NG).fill(false);
     let virilha = null;
     for (let i = 0; i < NG; i++) {
       const f = fDe(i), y = yS + f * T;
       if (y < lv.topo || y > lv.base) continue;
       if (virilha != null) continue;
-      const [limE, limD] = f > 0.1 ? limitesTronco(y) : [null, null];
+      let [limE, limD] = f > 0.1 ? limitesTronco(y) : [null, null];
+      let sujo = false;
+      if (f > 0.02) for (const bf of bracosFrente) {
+        const iv = bracoNaLinha(y, bf);
+        if (!iv) continue;
+        const cx = centroX(f), perto = bf.fwd > 0 ? iv[0] : iv[1];
+        if ((perto - cx) * bf.fwd < 0.25 * T) { sujo = true; break; } // braço colado no tronco nesta linha
+        if (bf.fwd > 0) limD = limD == null ? perto - 1 : Math.min(limD, perto - 1);
+        else limE = limE == null ? perto + 1 : Math.max(limE, perto + 1);
+      }
       const r = trecho(m, y, centroX(f), limE, limD);
       if (!r) { if (f > 0.6) virilha = f; continue; }
+      if (sujo) { contaminado[i] = true; continue; }
       perfil[i] = r.w / H;
       linhas[i] = [r.x0, r.x1, r.y];
+    }
+    // preenche as linhas descartadas (até 0,4 do tronco) com as vizinhas limpas
+    for (let i = 0; i < NG; i++) {
+      if (!contaminado[i] || perfil[i] != null) continue;
+      let a = i - 1; while (a >= 0 && perfil[a] == null) a--;
+      let b = i + 1; while (b < NG && perfil[b] == null && (contaminado[b] || b - i < 3)) b++;
+      if (a < 0 || b >= NG || perfil[b] == null || b - a > 40) continue;
+      const u = (i - a) / (b - a);
+      perfil[i] = perfil[a] + (perfil[b] - perfil[a]) * u;
+      if (linhas[a] && linhas[b]) linhas[i] = [linhas[a][0] + (linhas[b][0] - linhas[a][0]) * u, linhas[a][1] + (linhas[b][1] - linhas[a][1]) * u, yS + fDe(i) * T];
     }
 
     // Pescoço: só a parte de baixo do trecho boca→ombro (evita queixo e mandíbula).
@@ -476,6 +534,7 @@
     }
 
     (frente.avisos || []).forEach(a => avisos.push(a));
+    if (lado && !circ.peito && circ.abdomen) avisos.push('peitoCoberto');
     if (!lado) avisos.push('semLado');
     else if (lado.razaoOmbros != null && frente.razaoOmbros != null && lado.razaoOmbros > frente.razaoOmbros * 0.35) avisos.push('ladoIncompleto');
 

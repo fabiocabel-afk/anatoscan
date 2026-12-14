@@ -1,6 +1,6 @@
 /* AnatoScan — service worker. Troque a versão a cada publicação.
    A versão nova fica ESPERANDO até o usuário tocar em "Atualizar agora" (nunca interrompe o app). */
-const VERSAO = 'anatoscan-v1.1.1';
+const VERSAO = 'anatoscan-v1.2.0';
 const DETECTOR = 'anatoscan-detector-v1'; // arquivos do detector: não são apagados nas atualizações do app
 const CASCA = ['./', 'index.html', 'app.js', 'medidas.js', 'manifest.webmanifest', 'icones/icone.svg', 'icones/icone-192.png', 'icones/icone-512.png'];
 

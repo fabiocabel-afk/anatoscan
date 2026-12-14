@@ -1,12 +1,14 @@
 /* AnatoScan — fluxo do escaneamento: câmera, voz, etapas, histórico e resultado. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.1.1';
+  const APP_VERSION = '1.2.0';
   const M = window.Medidas;
   const $ = s => document.querySelector(s);
   const MODO_TESTE = new URLSearchParams(location.search).get('teste') === '1';
   const N_CAPTURAS = 12;          // quadros parados usados em cada captura
-  const FOLGA_MIN_CM = 5;         // distância mínima braço–corpo, de frente
+  const FOLGA_MIN_CM = 5;         // distância mínima braço–corpo, de frente (cotovelo, antebraço, punho)
+  const FOLGA_AXILA_CM = 2;       // perto da axila o braço também não pode encostar
+  const CONTAGEM_MS = MODO_TESTE ? 1500 : 10000; // tempo para ir até o lugar depois de tocar em "Pronto"
   const LS_CFG = 'anatoscan.cfg';
   const LS_ULTIMO = 'anatoscan.ultimo'; // formato antigo (até 1.0.5), migrado para o histórico
   const PROC_ALTURA = 640;        // altura (px) da imagem processada
@@ -156,10 +158,29 @@
     zerar() { this.chave = null; this.cand = null; }
   };
 
+  // ---------- nível do celular (sensor de inclinação) ----------
+  // Celular em pé e reto: beta ≈ 90°. Inclinação = quanto se afasta disso (para frente/trás) e de lado (gamma).
+  const Nivel = { frente: null, lado: null, ok: false };
+  function aoInclinar(e) {
+    if (e.beta == null) return;
+    Nivel.frente = e.beta - 90; Nivel.lado = e.gamma || 0; Nivel.ok = true;
+    if (S && S.estado === 'preparar') mostrarNivel();
+    if (S && CAPTURA[S.estado]) S.inclinacoes.push(Math.max(Math.abs(Nivel.frente), Math.abs(Nivel.lado)));
+  }
+  window.addEventListener('deviceorientation', aoInclinar);
+  function inclinacaoAtual() { return Nivel.ok ? Math.max(Math.abs(Nivel.frente), Math.abs(Nivel.lado)) : null; }
+  function mostrarNivel() {
+    const el = $('#nivelTxt'), i = inclinacaoAtual();
+    if (i == null) { el.textContent = 'Nível: sensor indisponível neste aparelho'; el.className = ''; $('#btnProntoPrep').textContent = 'Pronto, começar'; return; }
+    el.textContent = 'Inclinação: ' + Math.round(Math.abs(Nivel.frente)) + '° · de lado: ' + Math.round(Math.abs(Nivel.lado)) + '°' + (i <= 5 ? ' — reto ✓' : i <= 10 ? ' — endireite um pouco' : ' — muito inclinado');
+    el.className = i <= 5 ? 'bom' : i <= 10 ? 'medio' : 'ruim';
+    $('#btnProntoPrep').textContent = i > 10 ? 'Começar mesmo assim (celular inclinado)' : 'Pronto, começar';
+  }
+
   // ---------- etapas ----------
   // frente → girar1 → bracos2 → lado1 (tronco) → umBraco1 → girar2 → umBraco2 → pronto
-  const BARRA = { enquadrar: 0, posicao: 1, frente: 1, girar1: 2, bracos2: 2, lado1: 2, umBraco1: 3, girar2: 4, umBraco2: 4, pronto: 5 };
-  const NOMES = { enquadrar: 'Enquadrar', posicao: 'De frente', frente: 'De frente', girar1: 'Girar', bracos2: 'De lado', lado1: 'De lado',
+  const BARRA = { preparar: 0, contagem: 0, enquadrar: 0, posicao: 1, frente: 1, girar1: 2, bracos2: 2, lado1: 2, umBraco1: 3, girar2: 4, umBraco2: 4, pronto: 5 };
+  const NOMES = { preparar: 'Preparar o local', contagem: 'Vá para o seu lugar', enquadrar: 'Enquadrar', posicao: 'De frente', frente: 'De frente', girar1: 'Girar', bracos2: 'De lado', lado1: 'De lado',
     umBraco1: 'Braço 1', girar2: 'Outro lado', umBraco2: 'Braço 2', pronto: 'Pronto' };
   const CAPTURA = { frente: 1, lado1: 1, umBraco1: 1, umBraco2: 1 };
   const nomeLado = l => (l === 'dir' ? 'direito' : 'esquerdo');
@@ -167,7 +188,7 @@
   const sufixo = l => (l === 'dir' ? '_R' : '_L');
   let S = null;
   function novoEstado() {
-    return { estado: 'enquadrar', enqOk: false, falhas: 0, capt: [], paradoDesde: null, anterior: null,
+    return { estado: 'preparar', contagemFim: null, inclinacoes: [], enqOk: false, falhas: 0, capt: [], paradoDesde: null, anterior: null,
       frente: null, lado: null, bracos: {}, razaoFrente: null, perto1: null, imgFrente: null, imgLado: null };
   }
   function irPara(estado) {
@@ -176,6 +197,8 @@
     document.querySelectorAll('#etapas i').forEach((el, i) => { el.className = i < e ? 'feito' : i === e ? 'atual' : ''; });
     $('#nomeEtapa').textContent = NOMES[estado];
     $('#folgas').style.display = (estado === 'posicao' || estado === 'frente') ? '' : 'none';
+    $('#preparo').style.display = estado === 'preparar' ? '' : 'none';
+    $('#guias').style.display = (estado === 'preparar' || estado === 'contagem') ? 'block' : 'none';
     progresso(0);
   }
   function progresso(p) {
@@ -234,7 +257,11 @@
     mostrarFolgas(cm);
     const aE = M.anguloBraco(P.SH_L, P.WR_L), aD = M.anguloBraco(P.SH_R, P.WR_R);
     if (Math.max(aE, aD) > 55) return { ok: false, chave: 'baixarBracos', msg: 'Abaixe um pouco os braços, com as palmas viradas para as coxas.' };
+    const axila = ['dir', 'esq'].filter(l => fb['axila_' + l] != null && fb['axila_' + l] * cmPx < FOLGA_AXILA_CM);
     const piores = ['dir', 'esq'].filter(l => cm[l] == null || cm[l] < FOLGA_MIN_CM);
+    if (!piores.length && axila.length) {
+      return { ok: false, chave: 'axila_' + axila.join(''), msg: axila.length === 2 ? 'Abra um pouco mais os braços: eles estão encostando perto das axilas.' : 'Abra um pouco mais o braço ' + nomeLado(axila[0]) + ': ele está encostando perto da axila.' };
+    }
     if (piores.length) {
       const l = piores.length === 2 ? (cm.dir == null ? 'dir' : cm.esq == null ? 'esq' : (cm.dir <= cm.esq ? 'dir' : 'esq')) : piores[0];
       const quanto = cm[l] == null ? '' : ' Está a ' + Math.round(cm[l]) + ' centímetros.';
@@ -268,12 +295,27 @@
     }
     return true;
   }
+  // braço esticado mas abaixo da altura do ombro (ficaria na frente do peito)
+  const abaixoDoOmbro = (P, suf, T) => P['WR' + suf].y > P['SH' + suf].y + 0.12 * T;
+  const MSG_ALTURA = 'Levante um pouco mais os braços, até a altura dos ombros.';
   const MSG_MAO = 'Sua mão está saindo da imagem. Dê um passo para trás, para longe da direção do braço.';
 
   /* Núcleo: recebe um quadro (pontos + máscara) e avança as etapas. t = tempo em ms. Exposto para os testes. */
   function processarQuadro(lm, mask, W, H, t) {
     if (!S || S.estado === 'pronto') return;
     Diag.registrar(lm, mask, W, H, t);
+    if (S.estado === 'preparar') { desenharOverlay(lm, mask, W, H); return; } // em silêncio: a pessoa ajusta o local
+    if (S.estado === 'contagem') {
+      desenharOverlay(lm, mask, W, H);
+      if (S.contagemFim == null) S.contagemFim = t + CONTAGEM_MS;
+      const falta = Math.ceil((S.contagemFim - t) / 1000);
+      if (falta > 0) {
+        if (falta !== S.ultimoSeg) { S.ultimoSeg = falta; $('#instrucao').textContent = 'Começando em ' + falta + '…'; if (falta <= 3) bipe(520, 0.08); }
+        return;
+      }
+      irPara('enquadrar'); bipe(760, 0.15);
+      return Instr.definir('inicio', 'Vamos começar. Fique onde eu possa ver o seu corpo inteiro, da cabeça aos pés.', t, true);
+    }
     if (!lm || !mask) {
       S.anterior = null; S.paradoDesde = null;
       if (CAPTURA[S.estado]) { S.capt = []; progresso(0); }
@@ -312,14 +354,15 @@
     if (e === 'girar1') {
       if (!deLado(P, T) || !lp) return Instr.definir('girarMais', 'Continue girando devagar até ficar de lado.', t);
       S.perto1 = lp; irPara('bracos2');
-      return Instr.definir('bracos2', 'Isso. Agora estique os dois braços para frente, na altura dos ombros, com as palmas viradas uma para a outra.', t, true);
+      return Instr.definir('bracos2', 'Isso. Agora estique os dois braços para frente, na altura dos ombros, com as palmas viradas uma para a outra. Deixe os pés alinhados, um ao lado do outro.', t, true);
     }
     if (e === 'bracos2' || e === 'lado1') {
       const perto = sufixo(S.perto1), longe = sufixo(outro(S.perto1));
       let erro = null;
       if (!deLado(P, T) || lp !== S.perto1) erro = ['voltarLado', 'Fique de lado para mim, como antes.'];
       else if (!M.estaLevantado(P, perto, T) && !M.estaLevantado(P, longe, T)) erro = ['bracosFrente', 'Estique os dois braços para frente, na altura dos ombros.'];
-      else if (caido(P, longe, T) && P['WR' + longe].v >= 0.5) erro = ['outroBraco', 'Levante também o braço ' + nomeLado(outro(S.perto1)) + ' para frente.'];
+      else if (caido(P, longe, T) && P['WR' + longe].v >= 0.75) erro = ['outroBraco', 'Levante também o braço ' + nomeLado(outro(S.perto1)) + ' para frente.'];
+      else if (abaixoDoOmbro(P, M.estaLevantado(P, perto, T) ? perto : longe, T)) erro = ['bracosAltura', MSG_ALTURA];
       else if (!maoNaImagem(m, P, T)) erro = ['mao', MSG_MAO];
       if (erro) { if (e === 'lado1') irPara('bracos2'); return Instr.definir(erro[0], erro[1], t); }
       if (e === 'bracos2') { irPara('lado1'); return Instr.definir('paradoLado', 'Muito bem. Fique parado assim.', t, true); }
@@ -327,15 +370,17 @@
       S.lado = M.agregar(S.capt);
       S.imgLado = { mask: mask.slice(), W, H };
       bipe(880, 0.2); irPara('umBraco1');
-      return Instr.definir('umBraco1', 'Agora abaixe o braço ' + nomeLado(outro(S.perto1)) + ' e deixe só o ' + nomeLado(S.perto1) + ' esticado, com as costas da mão para mim.', t, true);
+      return Instr.definir('umBraco1', 'Agora abaixe o braço ' + nomeLado(outro(S.perto1)) + ' e deixe apenas o ' + nomeLado(S.perto1) + ' esticado para frente, com as costas da mão para mim.', t, true);
     }
     if (e === 'umBraco1' || e === 'umBraco2') {
       const alvo = e === 'umBraco1' ? S.perto1 : outro(S.perto1);
       const perto = sufixo(alvo), longe = sufixo(outro(alvo));
       let erro = null;
       if (!deLado(P, T) || lp !== alvo) erro = e === 'umBraco1' ? ['voltarLado', 'Fique de lado para mim, como antes.'] : ['girar2', 'Vire para o outro lado, até ficar com o lado ' + nomeLado(alvo) + ' para mim.'];
-      else if (!M.estaLevantado(P, perto, T) && !M.estaLevantado(P, longe, T)) erro = ['umFrente_' + alvo, 'Estique o braço ' + nomeLado(alvo) + ' para frente, na altura do ombro.'];
-      else if (!caido(P, longe, T) && M.estaLevantado(P, longe, T) && M.estaLevantado(P, perto, T)) erro = ['abaixe_' + alvo, 'Abaixe o braço ' + nomeLado(outro(alvo)) + ' e deixe só o ' + nomeLado(alvo) + ' esticado.'];
+      else if (!M.estaLevantado(P, perto, T) && !M.estaLevantado(P, longe, T)) erro = ['umFrente_' + alvo, 'Levante apenas o braço ' + nomeLado(alvo) + ' para frente, na altura do ombro.'];
+      // o braço do outro lado fica escondido atrás do corpo: só reclama dele no 1º braço e se estiver bem visível
+      else if (e === 'umBraco1' && M.estaLevantado(P, longe, T) && P['WR' + longe].v >= 0.75) erro = ['abaixe_' + alvo, 'Abaixe o braço ' + nomeLado(outro(alvo)) + ' e deixe apenas o ' + nomeLado(alvo) + ' esticado.'];
+      else if (abaixoDoOmbro(P, M.estaLevantado(P, perto, T) ? perto : longe, T)) erro = ['bracoAltura', 'Levante um pouco mais o braço, até a altura do ombro.'];
       else if (!maoNaImagem(m, P, T)) erro = ['mao', MSG_MAO];
       if (erro) { if (S.capt.length) { S.capt = []; progresso(0); } return Instr.definir(erro[0], erro[1], t); }
       if (!capturar(m, lm, mov, t, () => M.analisar(m, lm, 'braco'))) return;
@@ -355,7 +400,7 @@
       const alvo = outro(S.perto1);
       if (!deLado(P, T) || lp !== alvo) return Instr.definir('girar2', 'Vire para o outro lado, até ficar com o lado ' + nomeLado(alvo) + ' para mim.', t);
       irPara('umBraco2');
-      return Instr.definir('umBraco2', 'Agora estique só o braço ' + nomeLado(alvo) + ' para frente, com as costas da mão para mim.', t, true);
+      return Instr.definir('umBraco2', 'Agora levante apenas o braço ' + nomeLado(alvo) + ' para frente, na altura do ombro, com as costas da mão para mim.', t, true);
     }
   }
 
@@ -589,11 +634,12 @@
     cfg.alturaCm = alt;
     if (!gravarJSON(LS_CFG, cfg)) toast('Atenção: não consegui salvar suas configurações neste aparelho.', true);
     try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { }
+    try { if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) DeviceOrientationEvent.requestPermission().catch(() => { }); } catch (e) { }
     pedirPersistencia();
-    Voz.falar('Vamos começar. Apoie o celular em pé e afaste-se até eu ver o seu corpo inteiro.');
     S = novoEstado(); Instr.zerar(); canalAlfa = null; Diag.quadros = [];
-    mostrarTela('telaScanner'); irPara('enquadrar');
-    $('#instrucao').textContent = 'Afaste-se até eu ver o seu corpo inteiro, da cabeça aos pés.';
+    mostrarTela('telaScanner'); irPara('preparar');
+    $('#instrucao').textContent = 'Prepare o local';
+    mostrarNivel();
     if (MODO_TESTE) { $('#carregando').style.display = 'none'; return; }
     $('#carregando').style.display = 'flex'; $('.giro').style.display = '';
     try {
@@ -612,6 +658,14 @@
       $('.giro').style.display = 'none';
     }
   }
+  $('#btnProntoPrep').addEventListener('click', () => {
+    if (!S || S.estado !== 'preparar') return;
+    try { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); } catch (e) { }
+    S.inclinacaoInicial = inclinacaoAtual();
+    irPara('contagem');
+    $('#instrucao').textContent = 'Vá para o seu lugar…';
+    Voz.falar('Vá para o seu lugar. Vou começar em ' + Math.round(CONTAGEM_MS / 1000) + ' segundos.');
+  });
   function cancelar() {
     pararCamera(); S = null;
     $('.giro').style.display = '';
@@ -625,7 +679,8 @@
   async function concluir() {
     pararCamera();
     const rec = { id: novoId(), data: new Date().toISOString(), alturaCm: cfg.alturaCm, versao: APP_VERSION,
-      frente: S.frente, lado: S.lado, bracos: S.bracos, imgFrente: await silhuetaBlob(S.imgFrente), imgLado: await silhuetaBlob(S.imgLado) };
+      frente: S.frente, lado: S.lado, bracos: S.bracos,
+      inclinacao: S.inclinacoes.length ? S.inclinacoes.slice().sort((a, b) => a - b)[S.inclinacoes.length >> 1] : (S.inclinacaoInicial != null ? S.inclinacaoInicial : null), imgFrente: await silhuetaBlob(S.imgFrente), imgLado: await silhuetaBlob(S.imgLado) };
     atual = rec;
     try { await Hist.salvar(rec); }
     catch (e) { toast('ERRO: não consegui salvar este escaneamento no aparelho. Exporte as medidas agora para não perder.', true); }
@@ -647,7 +702,8 @@
     bracoEncostado: 'Os braços encostaram no corpo. Medi o braço pelo lado de fora e cortei o tronco na borda do braço, mas com os braços mais afastados fica mais preciso.',
     coxasEncostadas: 'As coxas estavam encostadas: medi cada uma até o meio do corpo. Afastando mais os pés fica mais preciso.',
     semLado: 'A vista de lado não foi capturada: as medidas do tronco ficaram incompletas.',
-    ladoIncompleto: 'Você talvez não estivesse totalmente de lado. Peito, cintura e quadril podem ter ficado imprecisos.'
+    ladoIncompleto: 'Você talvez não estivesse totalmente de lado. Peito, cintura e quadril podem ter ficado imprecisos.',
+    peitoCoberto: 'Na foto de lado, os braços ficaram na frente do peito e não deu para medir o peito. No próximo, estique os braços na altura dos ombros.'
   };
   const fmt = v => (v == null ? '—' : String(v).replace('.', ','));
   const calcular = rec => M.calcular(rec.frente, rec.lado, rec.alturaCm, cfg.calibracao, { bracos: rec.bracos || {} });
@@ -658,15 +714,16 @@
     $('#alturaRes').value = atual.alturaCm;
     $('#dataResultado').textContent = new Date(atual.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
     renderMedidas();
-    desenharSil($('#silFrente'), 'imgFrente', atual.frente);
-    desenharSil($('#silLado'), 'imgLado', atual.lado);
+    desenharMiniaturas();
   }
 
   function renderMedidas() {
     const r = calcular(atual);
     atual._calc = r;
     const av = $('#avisos'); av.innerHTML = '';
-    if (r.avisos.length) r.avisos.forEach(a => { const d = document.createElement('div'); d.className = 'aviso'; d.textContent = AVISOS[a] || a; av.appendChild(d); });
+    const lista = r.avisos.map(a => AVISOS[a] || a);
+    if (atual.inclinacao != null && atual.inclinacao > 6) lista.push('O celular estava inclinado ' + Math.round(atual.inclinacao) + '° durante o escaneamento. Com ele reto (até 5°) as medidas ficam mais precisas.');
+    if (lista.length) lista.forEach(a => { const d = document.createElement('div'); d.className = 'aviso'; d.textContent = a; av.appendChild(d); });
     else { const d = document.createElement('div'); d.className = 'ok-msg'; d.textContent = 'Escaneamento sem problemas detectados.'; av.appendChild(d); }
 
     const lc = $('#listaCirc');
@@ -745,59 +802,190 @@
     renderMedidas(); toast('Calibração removida.');
   }
 
-  // Desenha a silhueta com as linhas de medida (miniatura e tela cheia usam o mesmo desenho).
-  function urlImagem(campo) {
-    const b = atual && atual[campo];
-    if (!b) return null;
-    if (urls[campo] && urls[campo].b === b) return urls[campo].u;
-    if (urls[campo]) URL.revokeObjectURL(urls[campo].u);
-    urls[campo] = { b, u: URL.createObjectURL(b) };
-    return urls[campo].u;
-  }
-  function desenharSil(cv, campo, ag) {
-    const ctx = cv.getContext('2d');
-    if (!ag || !ag.desenho) { cv.width = 10; cv.height = 10; return Promise.resolve(); }
-    const D = ag.desenho; cv.width = D.w; cv.height = D.h;
-    ctx.fillStyle = '#1b1522'; ctx.fillRect(0, 0, D.w, D.h);
-    const linhas = () => {
-      const niv = (atual._calc && atual._calc.niveis) || {};
-      ctx.lineWidth = Math.max(2, D.h / 220); ctx.lineCap = 'round';
-      ctx.strokeStyle = '#99CC33';
-      for (const nome of ['peito', 'cintura', 'abdomen', 'quadril']) {
-        if (niv[nome] == null) continue;
-        const L = D.linhas[M.idxDe(niv[nome])]; if (!L) continue;
-        ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke();
-      }
-      if (D.pescocoIdx != null && D.linhas[D.pescocoIdx]) { const L = D.linhas[D.pescocoIdx]; ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke(); }
-      ctx.strokeStyle = '#FF9901';
-      for (const k in D.membros) { const p = D.membros[k]; if (!p || !p.a) continue; ctx.beginPath(); ctx.moveTo(p.a.x, p.a.y); ctx.lineTo(p.b.x, p.b.y); ctx.stroke(); }
-    };
-    // a câmera frontal mostra espelhado; a silhueta também, para bater com o que a pessoa viu
-    cv.style.transform = cfg.camera === 'user' ? 'scaleX(-1)' : '';
-    const u = urlImagem(campo);
-    return new Promise(ok => {
-      if (!u) { linhas(); return ok(); }
-      const im = new Image();
-      im.onload = () => { ctx.drawImage(im, 0, 0, D.w, D.h); linhas(); ok(); };
-      im.onerror = () => { linhas(); ok(); };
+  // ---------- silhuetas: recortadas no corpo, com linhas e valores ----------
+  const imgCache = new WeakMap();
+  function imgDe(blob) {
+    if (!blob) return Promise.resolve(null);
+    if (!imgCache.has(blob)) imgCache.set(blob, new Promise(ok => {
+      const u = URL.createObjectURL(blob), im = new Image();
+      im.onload = () => { ok(im); URL.revokeObjectURL(u); }; im.onerror = () => { ok(null); URL.revokeObjectURL(u); };
       im.src = u;
-    });
+    }));
+    return imgCache.get(blob);
+  }
+  const NOME_T = { peito: 'Peito', cintura: 'Cintura', abdomen: 'Abdômen', quadril: 'Quadril' };
+  // Monta a cena de uma vista: imagem, retângulo do corpo e linhas com o texto de cada medida.
+  async function cena(rec, campo, ag, vista) {
+    if (!rec || !ag || !ag.desenho) return null;
+    const D = ag.desenho, im = await imgDe(rec[campo]);
+    let x0 = D.w, y0 = D.h, x1 = -1, y1 = -1;
+    if (im) {
+      const c = document.createElement('canvas'); c.width = D.w; c.height = D.h;
+      const cx = c.getContext('2d', { willReadFrequently: true }); cx.drawImage(im, 0, 0, D.w, D.h);
+      const d = cx.getImageData(0, 0, D.w, D.h).data;
+      for (let y = 0; y < D.h; y++) for (let x = 0; x < D.w; x++) if (d[(y * D.w + x) * 4 + 3] > 60) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    }
+    if (x1 < x0) { x0 = 0; y0 = 0; x1 = D.w - 1; y1 = D.h - 1; }
+    const r = calcular(rec), niv = r.niveis || {}, circ = r.circ;
+    const linhas = [];
+    for (const nome of ['peito', 'cintura', 'abdomen', 'quadril']) {
+      if (niv[nome] == null) continue;
+      const L = D.linhas[M.idxDe(niv[nome])]; if (!L) continue;
+      const c = circ[nome];
+      linhas.push({ a: { x: L[0], y: L[2] }, b: { x: L[1], y: L[2] }, cor: '#99CC33', tronco: true, nome,
+        texto: vista === 'frente' ? NOME_T[nome] + ' ' + fmt(c && c.cm) : NOME_T[nome] + ' · prof. ' + fmt(c && c.profundidade) });
+    }
+    if (D.pescocoIdx != null && D.linhas[D.pescocoIdx] && circ.pescoco && circ.pescoco.cm != null) {
+      const L = D.linhas[D.pescocoIdx]; linhas.push({ a: { x: L[0], y: L[2] }, b: { x: L[1], y: L[2] }, cor: '#99CC33', tronco: true, texto: 'Pescoço ' + fmt(circ.pescoco.cm) });
+    }
+    for (const k in D.membros) {
+      const p = D.membros[k]; if (!p || !p.a) continue;
+      let texto;
+      if (vista === 'frente') { const c = circ[k]; texto = fmt(c && c.cm); }
+      else { const c = circ[k + '_' + (ag.ladoPerto || 'dir')]; texto = 'prof. ' + fmt(c && c.profundidade); }
+      linhas.push({ a: p.a, b: p.b, cor: '#FF9901', texto });
+    }
+    // centro do tronco (para alinhar a sobreposição)
+    const iq = niv.quadril != null ? M.idxDe(niv.quadril) : null, Lq = iq != null ? D.linhas[iq] : null;
+    const centro = Lq ? (Lq[0] + Lq[1]) / 2 : (x0 + x1) / 2;
+    return { im, D, box: { x0, y0, x1, y1 }, linhas, centro, espelho: cfg.camera === 'user', vista };
+  }
+  function caixaArredondada(ctx, x, y, w, h, r) {
+    ctx.beginPath(); ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.arcTo(x + w, y, x + w, y + r, r); ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r); ctx.lineTo(x + r, y + h); ctx.arcTo(x, y + h, x, y + h - r, r); ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r); ctx.closePath();
+  }
+  // Rótulo em "pílula". ocupados = áreas já usadas: se bater, tenta acima/abaixo até achar espaço livre.
+  function rotulo(ctx, t, x, y, fs, cor, W, H, ocupados) {
+    const w = ctx.measureText(t).width + fs * 0.9, h = fs * 1.5;
+    const X = Math.min(Math.max(x - w / 2, 2), W - w - 2);
+    let Y = Math.min(Math.max(y - h / 2, 2), H - h - 2);
+    if (ocupados) {
+      const bate = yy => ocupados.some(o => X < o.x + o.w + 2 && X + w + 2 > o.x && yy < o.y + o.h + 2 && yy + h + 2 > o.y);
+      const base = Y;
+      for (let k = 1; k <= 8 && bate(Y); k++) Y = Math.min(Math.max(base + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * (h + 3), 2), H - h - 2);
+      ocupados.push({ x: X, y: Y, w, h });
+    }
+    ctx.fillStyle = 'rgba(13,10,16,0.85)'; caixaArredondada(ctx, X, Y, w, h, h / 2); ctx.fill();
+    ctx.strokeStyle = cor; ctx.lineWidth = Math.max(1.5, fs / 9); ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText(t, X + fs * 0.45, Y + h / 2 + fs * 0.05);
+  }
+  let ultimosRotulos = [];
+  // Desenha a cena recortada no corpo, com a altura pedida (e rótulos, se pedido).
+  function desenharCena(cv, cn, altura, comRotulos) {
+    const ctx = cv.getContext('2d');
+    if (!cn) { cv.width = 10; cv.height = 10; return; }
+    const { D, box } = cn, hb = box.y1 - box.y0 + 1;
+    const mgY = Math.round(hb * 0.04), mgX = Math.round(hb * (comRotulos ? 0.12 : 0.04));
+    const x0 = Math.max(0, box.x0 - mgX), y0 = Math.max(0, box.y0 - mgY), x1 = Math.min(D.w, box.x1 + mgX + 1), y1 = Math.min(D.h, box.y1 + mgY + 1);
+    const s = altura / (y1 - y0), W = Math.max(1, Math.round((x1 - x0) * s)), H = Math.round(altura);
+    cv.width = W; cv.height = H;
+    ctx.fillStyle = '#1b1522'; ctx.fillRect(0, 0, W, H);
+    // a câmera frontal mostra espelhado: a silhueta também (o texto continua normal)
+    const tx = x => { const v = (x - x0) * s; return cn.espelho ? W - v : v; }, ty = y => (y - y0) * s;
+    ctx.save(); if (cn.espelho) { ctx.translate(W, 0); ctx.scale(-1, 1); }
+    if (cn.im) ctx.drawImage(cn.im, x0, y0, x1 - x0, y1 - y0, 0, 0, W, H);
+    ctx.restore();
+    ctx.lineCap = 'round'; ctx.lineWidth = Math.max(2, H / 220);
+    for (const l of cn.linhas) { ctx.strokeStyle = l.cor; ctx.beginPath(); ctx.moveTo(tx(l.a.x), ty(l.a.y)); ctx.lineTo(tx(l.b.x), ty(l.b.y)); ctx.stroke(); }
+    if (!comRotulos) return;
+    const fs = Math.max(11, Math.round(H * 0.022));
+    ctx.font = '700 ' + fs + 'px system-ui, -apple-system, Roboto, sans-serif';
+    const meioX = tx(cn.centro), ocupados = [];
+    for (const l of cn.linhas) {
+      if (!l.texto) continue;
+      const ax = tx(l.a.x), bx = tx(l.b.x), ay = ty(l.a.y), by = ty(l.b.y);
+      let px, py;
+      if (l.tronco) { px = (ax + bx) / 2; py = Math.min(ay, by) - fs * 0.95; }
+      else { const fora = Math.abs(ax - meioX) > Math.abs(bx - meioX) ? [ax, ay] : [bx, by]; px = fora[0] + (fora[0] < meioX ? -1 : 1) * fs * 2.2; py = fora[1]; }
+      rotulo(ctx, l.texto, px, py, fs, l.cor, W, H, ocupados);
+      ultimosRotulos.push(l.texto);
+    }
+  }
+  // Frente e lado na MESMA altura, uma sobre a outra (alinhadas pelo centro do quadril).
+  function desenharJuntas(cv, cf, cl, altura) {
+    const ctx = cv.getContext('2d');
+    if (!cf || !cl) { cv.width = 10; cv.height = 10; return; }
+    const prep = cn => {
+      const hb = cn.box.y1 - cn.box.y0 + 1, s = altura * 0.92 / hb;
+      const esq = (cn.centro - cn.box.x0) * s, dir = (cn.box.x1 - cn.centro) * s;
+      return { cn, s, esq: cn.espelho ? dir : esq, dir: cn.espelho ? esq : dir };
+    };
+    const a = prep(cf), b = prep(cl);
+    // largura pela vista de frente (o braço esticado da vista de lado pode ficar cortado)
+    const meia = Math.max(a.esq, a.dir, altura * 0.2) + altura * 0.06;
+    const W = Math.round(meia * 2), H = Math.round(altura);
+    cv.width = W; cv.height = H;
+    ctx.fillStyle = '#1b1522'; ctx.fillRect(0, 0, W, H);
+    const topo = altura * 0.04;
+    const pintar = (p, cor, alfa) => {
+      const { cn, s } = p, tmp = document.createElement('canvas'); tmp.width = cn.D.w; tmp.height = cn.D.h;
+      const t = tmp.getContext('2d'); if (cn.im) t.drawImage(cn.im, 0, 0, cn.D.w, cn.D.h);
+      t.globalCompositeOperation = 'source-in'; t.fillStyle = cor; t.fillRect(0, 0, cn.D.w, cn.D.h);
+      ctx.save(); ctx.globalAlpha = alfa;
+      ctx.translate(W / 2, topo);
+      if (cn.espelho) ctx.scale(-1, 1);
+      ctx.drawImage(tmp, -cn.centro * s, -cn.box.y0 * s, cn.D.w * s, cn.D.h * s);
+      ctx.restore();
+    };
+    pintar(a, '#7d3cb5', 0.75);
+    pintar(b, '#99CC33', 0.45);
+    // linhas e valores do tronco (largura de frente × profundidade de lado)
+    const r = calcular(atual), fs = Math.max(11, Math.round(H * 0.02)), ocupados = [];
+    ctx.font = '700 ' + fs + 'px system-ui, -apple-system, Roboto, sans-serif';
+    for (const l of cf.linhas) {
+      if (!l.tronco || !l.nome) continue;
+      const y = topo + (l.a.y - cf.box.y0) * a.s, c = r.circ[l.nome];
+      ctx.strokeStyle = '#ffffffaa'; ctx.lineWidth = Math.max(1.5, H / 300); ctx.setLineDash([6, 5]);
+      ctx.beginPath(); ctx.moveTo(W * 0.04, y); ctx.lineTo(W * 0.96, y); ctx.stroke(); ctx.setLineDash([]);
+      const t = NOME_T[l.nome] + ' ' + fmt(c && c.cm) + ' (' + fmt(c && c.largura) + ' × ' + fmt(c && c.profundidade) + ')';
+      rotulo(ctx, t, W / 2, y - fs * 0.95, fs, '#99CC33', W, H, ocupados);
+      ultimosRotulos.push(t);
+    }
   }
 
-  // Visor em tela cheia com zoom
+  // Miniaturas no resultado (recortadas no corpo)
+  async function desenharMiniaturas() {
+    const rec = atual;
+    const [cf, cl] = await Promise.all([cena(rec, 'imgFrente', rec.frente, 'frente'), cena(rec, 'imgLado', rec.lado, 'lado')]);
+    if (rec !== atual) return;
+    desenharCena($('#silFrente'), cf, 640, false);
+    desenharCena($('#silLado'), cl, 640, false);
+  }
+
+  // Visor em tela cheia: arraste para o lado (Frente → Lado → Frente + Lado), com zoom
   let zoom = 1;
-  function abrirVisor(campo, ag, titulo) {
-    if (!ag || !ag.desenho) return;
-    $('#visorTitulo').textContent = titulo; zoom = 1; aplicarZoom();
+  const TITULOS = ['Frente', 'Lado', 'Frente + Lado'];
+  async function abrirVisor(indice) {
+    if (!atual) return;
+    zoom = 1; aplicarZoom();
     $('#visor').style.display = 'flex';
     try { history.pushState({ tela: 'telaResultado', visor: true }, ''); } catch (e) { }
-    desenharSil($('#visorCanvas'), campo, ag);
+    ultimosRotulos = [];
+    const alt = Math.round(Math.min(1600, Math.max(900, ($('#visorArea').clientHeight || 700) * (window.devicePixelRatio || 1))));
+    const [cf, cl] = await Promise.all([cena(atual, 'imgFrente', atual.frente, 'frente'), cena(atual, 'imgLado', atual.lado, 'lado')]);
+    desenharCena($('#vsFrente'), cf, alt, true);
+    desenharCena($('#vsLado'), cl, alt, true);
+    desenharJuntas($('#vsJuntas'), cf, cl, alt);
+    const area = $('#visorArea');
+    area.scrollLeft = indice * area.clientWidth;
+    marcarSlide(indice);
   }
-  function aplicarZoom() { $('#visorCanvas').style.height = (100 * zoom) + '%'; }
-  $('#silFrente').addEventListener('click', () => abrirVisor('imgFrente', atual && atual.frente, 'Frente'));
-  $('#silLado').addEventListener('click', () => abrirVisor('imgLado', atual && atual.lado, 'Lado'));
+  function slideAtual() { const a = $('#visorArea'); return Math.round(a.scrollLeft / Math.max(1, a.clientWidth)); }
+  function marcarSlide(i) {
+    $('#visorTitulo').textContent = TITULOS[i] || '';
+    document.querySelectorAll('#visorPontos i').forEach((el, k) => el.classList.toggle('on', k === i));
+  }
+  $('#visorArea').addEventListener('scroll', () => marcarSlide(slideAtual()), { passive: true });
+  function aplicarZoom() {
+    document.querySelectorAll('#visorArea canvas').forEach(c => {
+      c.style.height = zoom > 1 ? (100 * zoom) + '%' : ''; c.style.maxHeight = zoom > 1 ? 'none' : ''; c.style.maxWidth = zoom > 1 ? 'none' : '';
+    });
+    document.querySelectorAll('#visorArea .slide').forEach(sl => sl.classList.toggle('zoom', zoom > 1));
+  }
+  $('#silFrente').addEventListener('click', () => abrirVisor(0));
+  $('#silLado').addEventListener('click', () => abrirVisor(1));
   $('#zoomMais').addEventListener('click', () => { zoom = Math.min(4, zoom * 1.5); aplicarZoom(); });
-  $('#zoomMenos').addEventListener('click', () => { zoom = Math.max(1, zoom / 1.5); aplicarZoom(); });
+  $('#zoomMenos').addEventListener('click', () => { zoom = Math.max(1, zoom / 1.5); if (zoom < 1.05) zoom = 1; aplicarZoom(); });
   function fecharVisor() {
     if ($('#visor').style.display === 'none') return;
     if (history.state && history.state.visor) history.back(); // o "voltar" fecha o visor
@@ -874,9 +1062,8 @@
       let r = null; try { r = calcular(rec); } catch (e) { }
       const v = k => (r && r.circ[k] && r.circ[k].cm != null ? fmt(r.circ[k].cm) : '—');
       const el = document.createElement('div'); el.className = 'hist';
-      const img = document.createElement('img'); img.alt = '';
-      if (rec.imgFrente) { img.src = URL.createObjectURL(rec.imgFrente); img.onload = () => URL.revokeObjectURL(img.src); }
-      if (cfg.camera === 'user') img.style.transform = 'scaleX(-1)';
+      const img = document.createElement('canvas'); img.className = 'mini';
+      cena(rec, 'imgFrente', rec.frente, 'frente').then(cn => desenharCena(img, cn, 192, false)).catch(() => { });
       const tx = document.createElement('div');
       tx.innerHTML = `<div class="t1">${new Date(rec.data).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}</div>` +
         `<div class="t2">Peito ${v('peito')} · Abdômen ${v('abdomen')} · Quadril ${v('quadril')}<br>Braço D ${v('braco_dir')} · Coxa D ${v('coxa_dir')} · altura ${fmt(rec.alturaCm)} cm</div>`;
@@ -1002,6 +1189,7 @@
     ultimaFala: () => Voz.ultimoTexto,
     exportacao: () => dadosExportacao(),
     atual: () => atual,
+    rotulos: () => ultimosRotulos.slice(),
     historico: () => Hist.listar()
   };
 })();
